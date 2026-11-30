@@ -69,3 +69,77 @@ def test_mock_backend_exposes_battery_and_module_status():
         await backend.stop()
 
     asyncio.run(run())
+
+
+def test_read_loop_survives_malformed_frame():
+    backend = MiioBackend({"miio": {"enabled": True}})
+    good = encode_frame(MSG_STATUS_RESP, b'{"battery": {"soc": 55}}', 3)
+    chunks = [b"\x00\x11", good]
+
+    class Reader:
+        async def read(self, _size):
+            if chunks:
+                return chunks.pop(0)
+            raise ConnectionError("closed")
+
+    async def run():
+        try:
+            await backend._read_loop(Reader())
+        except ConnectionError:
+            pass
+
+    asyncio.run(run())
+    assert backend._status["battery"]["soc"] == 55
+
+
+def test_run_reconnects_after_read_loop_exit(monkeypatch):
+    import pytest
+    from rp_server.drivers import miio as miio_mod
+
+    if miio_mod.serial_asyncio is None:
+        pytest.skip("pyserial-asyncio not installed")
+
+    opens = []
+
+    class Reader:
+        async def read(self, _size):
+            return b""  # EOF -> ConnectionError
+
+    class Writer:
+        def write(self, _data):
+            pass
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    async def fake_open(url, baudrate):
+        opens.append(url)
+        return Reader(), Writer()
+
+    monkeypatch.setattr(
+        miio_mod.serial_asyncio, "open_serial_connection", fake_open)
+    backend = MiioBackend({"miio": {"enabled": True, "reconnect_s": 0.1}})
+
+    async def run():
+        task = asyncio.create_task(backend._run())
+        try:
+            for _ in range(50):
+                if len(opens) >= 2:
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            backend._stop.set()
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(run())
+    assert len(opens) >= 2

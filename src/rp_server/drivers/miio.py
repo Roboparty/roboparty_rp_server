@@ -220,14 +220,20 @@ class MiioBackend:
                 logger.info("Miio serial ready: %s @ %d", self._port, self._baudrate)
                 read_task = asyncio.create_task(
                     self._read_loop(reader), name="miio_read")
+                io_task = asyncio.create_task(self._io_loop(), name="miio_io")
                 try:
-                    await self._io_loop()
+                    done, _pending = await asyncio.wait(
+                        {read_task, io_task},
+                        return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        exc = task.exception()
+                        if exc is not None:
+                            raise exc
                 finally:
-                    read_task.cancel()
-                    try:
-                        await read_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
+                    for task in (read_task, io_task):
+                        task.cancel()
+                    await asyncio.gather(
+                        read_task, io_task, return_exceptions=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -262,7 +268,12 @@ class MiioBackend:
             data = await reader.read(4096)
             if not data:
                 raise ConnectionError("serial closed")
-            for msg_type, _seq, payload in decoder.feed(data):
+            try:
+                frames = decoder.feed(data)
+            except MiioFrameError as exc:
+                logger.warning("Miio frame decode failed: %s", exc)
+                continue
+            for msg_type, _seq, payload in frames:
                 self._last_seen = time.monotonic()
                 self._online = True
                 if msg_type == MSG_STATUS_RESP:

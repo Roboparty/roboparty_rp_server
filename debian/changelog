@@ -1,3 +1,10 @@
+roboparty-rp-server (1.6.1-1) unstable; urgency=medium
+
+  * Make the miio serial backend reconnect when the read loop exits and
+    tolerate malformed frames; add regression tests.
+
+ -- RoboParty <2321901849@qq.com>  Mon, 30 Nov 2026 17:10:00 +0800
+
 roboparty-rp-server (1.6.0-1) unstable; urgency=medium
 
   * Add serial control lease handshake (LeaseCommand/LeaseResponse). Serial

@@ -16,6 +16,7 @@ class AppState:
     motors: Any = None
     imu: Any = None
     bms: Any = None
+    miio: Any = None
     joy: Any = None
     policy: Any = None
     handler: Any = None

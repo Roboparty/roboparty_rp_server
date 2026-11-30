@@ -87,6 +87,17 @@ serial:
   port: "/dev/ttyAMA0"
   baudrate: 115200
 
+# R528 / Mi Home serial backend. The R528 app owns the Mi Home protocol;
+# rp_server only reads battery/module status and requests high-level scenes.
+miio:
+  enabled: false
+  port: "/dev/ttyS1"
+  baudrate: 921600
+  heartbeat_s: 1.0
+  poll_interval_s: 2.0
+  timeout_s: 2.0
+  reconnect_s: 1.0
+
 bluetooth:
   channel: 1
 

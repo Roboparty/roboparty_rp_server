@@ -4,6 +4,8 @@ roboparty-rp-server (1.6.0-1) unstable; urgency=medium
     queries stay read-only; motion, policy and reset require an explicit lease.
   * Allow transports.serial as an opt-in trusted link; UDP/Bluetooth and the
     direct CAN gamepad remain fail-closed.
+  * Add an optional R528 / Mi Home serial backend (miio) exposing battery and
+    module status plus scene requests; disabled by default.
 
  -- RoboParty <2321901849@qq.com>  Wed, 11 Nov 2026 13:30:00 +0800
 

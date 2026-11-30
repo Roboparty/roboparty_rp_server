@@ -35,6 +35,7 @@ from .tui_backend import TuiBackend, TuiError
 from ..drivers.motors import MotorDriver
 from ..drivers.imu import IMUDriver
 from ..drivers.bms import BMSDriver
+from ..drivers.miio import MiioBackend, MockMiioBackend
 from ..drivers.joy import JoyDriver
 from ..drivers.policy import DEFAULT_LAUNCH_CMD, PolicyDriver, screen_instance_running
 from ..drivers.mock import (
@@ -122,11 +123,13 @@ def create_app(config: dict) -> FastAPI:
         motors = MockMotorsDriver()
         imu = MockImuDriver()
         bms = MockBmsDriver()
+        miio = MockMiioBackend()
         joy = MockJoyDriver()
     else:
         motors = MotorDriver()
         imu = IMUDriver()
         bms = BMSDriver()
+        miio = MiioBackend(config)
         joy = JoyDriver()
     robot_cfg = config.get("robot", {})
     ready_service = str(robot_cfg.get("ready_service", "start_inference"))
@@ -169,6 +172,7 @@ def create_app(config: dict) -> FastAPI:
         "motors": mock,
         "imu": mock,
         "bms": mock,
+        "miio": mock,
         "joy": mock,
     }
 
@@ -405,6 +409,7 @@ def create_app(config: dict) -> FastAPI:
         motors=motors,
         imu=imu,
         bms=bms,
+        miio=miio,
         joy=joy,
         policy=policy,
         handler=handler,
@@ -472,6 +477,8 @@ def create_app(config: dict) -> FastAPI:
             "bms": bms.init(config),
             "joy": joy.init(),
         })
+        await miio.start()
+        hardware_status["miio"] = miio.ready
         missing = _missing_hardware(hardware_status, required_hardware)
         if missing:
             message = f"required hardware unavailable: {', '.join(missing)}"
@@ -511,6 +518,7 @@ def create_app(config: dict) -> FastAPI:
         segment_recorder.close()
         if policy.running:
             await policy.stop()
+        await miio.stop()
         joy.deinit()
         imu.deinit()
         bms.deinit()
@@ -528,6 +536,7 @@ def create_app(config: dict) -> FastAPI:
             "hw_ready": ready,
             "hardware": dict(hardware_status),
             "required_hardware": list(required_hardware),
+            "miio": await miio.read(),
             "mock": mock,
             "developer_mode": developer_mode,
             "version": __version__,
@@ -559,6 +568,7 @@ def create_app(config: dict) -> FastAPI:
             "motor_errors": await motor_errors_provider(),
             "battery": MessageToDict(telemetry.last_battery.battery) if telemetry.last_battery else None,
             "imu": MessageToDict(telemetry.last_imu.imu) if telemetry.last_imu else None,
+            "miio": await miio.read(),
         })
 
     # ------------------------------------------------------------------

@@ -1,3 +1,11 @@
+roboparty-rp-server (1.6.3-1) unstable; urgency=medium
+
+  * Add rp_server.joy_bridge and the rp-joy-bridge service. The server process
+    stays ROS-free and sends joy state over UDP; this separate service (ROS
+    side) publishes sensor_msgs/Joy on /joy. It is skipped when ROS is absent.
+
+ -- RoboParty <2321901849@qq.com>  Thu, 03 Dec 2026 13:00:00 +0800
+
 roboparty-rp-server (1.6.2-1) unstable; urgency=medium
 
   * Remove the uinput virtual gamepad. rp_server now sends axis/button state

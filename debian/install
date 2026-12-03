@@ -1,6 +1,7 @@
 etc/default/rp-server etc/default/
 etc/systemd/system/rp-server.service etc/systemd/system/
 etc/systemd/system/rp-btwifi.service etc/systemd/system/
+etc/systemd/system/rp-joy-bridge.service etc/systemd/system/
 scripts/rp-server-config usr/sbin/
 scripts/rp-server-pair usr/sbin/
 scripts/rp-server-gen-tls usr/sbin/

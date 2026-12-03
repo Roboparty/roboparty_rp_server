@@ -1,0 +1,26 @@
+[Unit]
+Description=RoboParty joy bridge (rp_server UDP -> ROS /joy)
+# The rp_server process itself stays ROS-free. This separate service consumes
+# its UDP joy state and publishes sensor_msgs/Joy. Skip when ROS is absent.
+ConditionPathExistsGlob=/opt/ros/*/setup.bash
+After=network-online.target rp-server.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=PYTHONNOUSERSITE=1
+Environment=PYTHONUNBUFFERED=1
+# Use the same middleware as the inference stack.
+Environment=RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+EnvironmentFile=-/etc/roboos/env
+EnvironmentFile=-/etc/default/rp-server
+ExecStart=/bin/bash -lc 'ROBOOS_PREFIX=$${ROBOOS_PREFIX:-/opt/roboparty}; for s in /opt/ros/*/setup.bash; do [ -f "$$s" ] && . "$$s" && break; done; export PYTHONPATH=$$ROBOOS_PREFIX/lib/python3/dist-packages:$${PYTHONPATH:-}; exec /usr/bin/python3 -m rp_server.joy_bridge'
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

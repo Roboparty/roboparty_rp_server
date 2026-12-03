@@ -17,7 +17,7 @@ _Axis = commands_pb2.Axis
 _Button = commands_pb2.Button
 _ButtonState = commands_pb2.ButtonState
 
-# Keep in sync with rp_server.drivers.joy AXIS_MAP / BTN_MAP.
+# Keep in sync with the joy bridge mapping (joy_udp.py / joy_bridge.py).
 _AXIS_BY_NAME = {
     "lx": _Axis.AXIS_LX, "ly": _Axis.AXIS_LY,
     "rx": _Axis.AXIS_RX, "ry": _Axis.AXIS_RY,

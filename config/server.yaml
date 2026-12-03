@@ -10,6 +10,9 @@ server:
   port: 9000
   # true: skip hardware pybind, push synthetic telemetry (dev / CI)
   mock: false
+  # Publish joystick state for the ROS /joy bridge (joy_bridge.py).
+  # No uinput device is created. Override with RP_VIRTUAL_JOY=0/1.
+  virtual_joy: true
 
 auth:
   # Native WS/HTTP clients send Authorization: Bearer $RP_SERVICE_TOKEN.

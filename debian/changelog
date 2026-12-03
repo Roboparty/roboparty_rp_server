@@ -1,3 +1,13 @@
+roboparty-rp-server (1.6.2-1) unstable; urgency=medium
+
+  * Remove the uinput virtual gamepad. rp_server now sends axis/button state
+    over localhost UDP (RP_JOY_UDP_PORT, default 9123); a ROS bridge publishes
+    sensor_msgs/Joy on /joy. No /dev/input device is created.
+  * Add server.virtual_joy / RP_VIRTUAL_JOY to disable publishing.
+
+ -- RoboParty <2321901849@qq.com>  Thu, 03 Dec 2026 12:00:00 +0800
+
+
 roboparty-rp-server (1.6.1-1) unstable; urgency=medium
 
   * Make the miio serial backend reconnect when the read loop exits and

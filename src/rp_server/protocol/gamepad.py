@@ -20,7 +20,7 @@ from .enums import axis_value, button_value
 
 logger = logging.getLogger("rp_server.gamepad")
 
-# Canonical driver button / axis names used by JoyDriver
+# Canonical driver button / axis names used by the joy drivers
 BTN_NAMES = (
     "a", "b", "x", "y", "lb", "rb", "ltb", "rtb", "ls", "rs",
     "du", "dd", "dl", "dr", "start", "select", "mode",

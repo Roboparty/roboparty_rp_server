@@ -36,7 +36,8 @@ from ..drivers.motors import MotorDriver
 from ..drivers.imu import IMUDriver
 from ..drivers.bms import BMSDriver
 from ..drivers.miio import MiioBackend, MockMiioBackend
-from ..drivers.joy import JoyDriver
+from ..drivers.joy import DisabledJoyDriver
+from ..drivers.joy_udp import UdpJoyDriver
 from ..drivers.policy import DEFAULT_LAUNCH_CMD, PolicyDriver, screen_instance_running
 from ..drivers.mock import (
     MockBmsDriver,
@@ -118,6 +119,15 @@ def create_app(config: dict) -> FastAPI:
         logger.warning("running in MOCK mode (synthetic telemetry, no hardware pybind)",
                        extra={"event_type": "startup"})
 
+    virtual_joy_env = os.environ.get("RP_VIRTUAL_JOY")
+    if virtual_joy_env is None:
+        virtual_joy = bool(config.get("server", {}).get("virtual_joy", True))
+    else:
+        virtual_joy = virtual_joy_env.strip().lower() in ("1", "true", "yes", "on")
+    if not virtual_joy:
+        logger.warning("virtual joystick disabled by config/env",
+                       extra={"event_type": "startup"})
+
     # --- drivers ---
     if mock:
         motors = MockMotorsDriver()
@@ -130,7 +140,7 @@ def create_app(config: dict) -> FastAPI:
         imu = IMUDriver()
         bms = BMSDriver()
         miio = MiioBackend(config)
-        joy = JoyDriver()
+        joy = UdpJoyDriver() if virtual_joy else DisabledJoyDriver()
     robot_cfg = config.get("robot", {})
     ready_service = str(robot_cfg.get("ready_service", "start_inference"))
     ready_timeout_s = float(robot_cfg.get("ready_timeout_s", 15.0))

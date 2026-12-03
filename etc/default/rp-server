@@ -14,3 +14,10 @@ RP_LOG_LEVEL=info
 # RP_SERVICE_TOKEN=<random value of at least 32 characters>
 # Native WS/HTTP clients must send this as a Bearer credential. Paired JWTs
 # are also accepted. auth.service_scopes defaults to read/control, not admin.
+
+# Joystick: rp_server sends state to the ROS joy bridge (no uinput device).
+# Set to 0 to disable publishing. The UDP port must match joy_bridge.py.
+# RP_VIRTUAL_JOY=1
+# RP_JOY_UDP_PORT=9123
+# Joystick source for start_robot.sh: physical (joy_node) or app (joy_bridge.py).
+# JOY_SOURCE=physical

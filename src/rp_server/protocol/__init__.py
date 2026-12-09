@@ -10,6 +10,7 @@ PROTOCOL_FEATURES = (
     "policy-ready-v2",
     "stop-receipt-v2",
     "control-lock-v2",
+    "token-renew-v2",
 )
 
 # Importing the generated package installs its directory on sys.path so the

@@ -19,6 +19,9 @@ auth:
   # Configure a random token (>=32 chars) in the protected service environment.
   # Paired App JWTs also work. No localhost authentication bypass.
   service_scopes: [read, control, admin]  # admin lets the local MCP service use reset.
+  # Paired-app JWT TTL (seconds). Unset = app_auth.DEFAULT_TTL; RP_JWT_TTL overrides.
+  # Values below 60 s are clamped.
+  # token_ttl_s: <seconds>
 
 control:
   lease_ttl_s: 3.0

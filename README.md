@@ -70,6 +70,13 @@ board, `grpcio-tools` on the build host). The generated bindings under
   (`device_id` = paired `appKeyId`) → `challenge` → `challenge_response`
   (ECDSA/Ed25519 signature over `<appKeyId>:<challenge>`) → `auth_result` with a
   short-lived JWT (EdDSA, scopes `read control`).
+- Token renewal: the app renews its JWT in-band on the same socket
+  (`auth_request` → `challenge` → `challenge_response` → `auth_result` with
+  `"renew": true` and a relative `expires_in_ms`). Connection and control lease
+  are untouched; old tokens stay valid until their own `exp`. The app renews at
+  2/3 TTL and the server refuses earlier requests (one compensating renewal is
+  allowed for a client still holding the previous token). TTLs below 60 s are
+  clamped. TTL: `auth.token_ttl_s` / `RP_JWT_TTL`. Feature flag: `token-renew-v2`.
 - `tls.enabled: true` runs uvicorn with `ssl_certfile`/`ssl_keyfile`. Generate a
   self-signed cert with `rp-server-gen-tls` (installed from
   `scripts/rp-server-gen-tls`); `/identity.tlsSpkiSha256` is the pin value.

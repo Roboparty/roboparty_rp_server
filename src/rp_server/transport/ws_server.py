@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse
 from google.protobuf.json_format import MessageToDict
 
 from .. import __version__
-from ..auth.app_auth import AuthError, issue_token, verify_app_signature
+from ..auth.app_auth import AuthError, DEFAULT_TTL, issue_token, verify_app_signature
 from ..auth.access import AccessPolicy
 from ..auth.device_key import DEFAULT_PATH, identity_fields, load_or_create
 from ..auth.pairing import PairingError, PairingManager
@@ -58,6 +58,10 @@ from .can_joy_listener import CANJoyListener
 logger = logging.getLogger("rp_server.transport")
 packet_logger = logging.getLogger("rp_server.packets")
 
+# Paired-app JWTs shorter than this leave no room for 2/3 renewal + retries.
+MIN_JWT_TTL_S = 60
+CHALLENGE_TTL_S = 10  # seconds to answer a challenge (handshake and renewal)
+
 
 def _missing_hardware(status: dict[str, bool], required: tuple[str, ...]) -> list[str]:
     return [name for name in required if not status.get(name, False)]
@@ -65,6 +69,11 @@ def _missing_hardware(status: dict[str, bool], required: tuple[str, ...]) -> lis
 
 def _now_ms() -> int:
     return time.time_ns() // 1_000_000
+
+
+def _expires_in_ms(expires_ms: int) -> int:
+    """Remaining lifetime in ms; 0 for non-expiring service-token sessions."""
+    return max(0, expires_ms - _now_ms()) if expires_ms else 0
 
 
 def _conn_envelope(connected: bool, hardware_ok: bool) -> Envelope:
@@ -207,8 +216,28 @@ def create_app(config: dict) -> FastAPI:
     except Exception as exc:
         logger.warning("JWT signing key unavailable: %s", exc)
         jwt_key = None
+    auth_cfg = config.get("auth", {})
     access = AccessPolicy(jwt_key, pairing, os.environ.get("RP_SERVICE_TOKEN", ""),
-                          config.get("auth", {}).get("service_scopes", ["read", "control", "admin"]))
+                          auth_cfg.get("service_scopes", ["read", "control", "admin"]))
+    raw_ttl = auth_cfg.get("token_ttl_s", DEFAULT_TTL)
+    try:
+        jwt_ttl_s = int(raw_ttl)
+    except (TypeError, ValueError):
+        logger.warning("Ignoring invalid auth.token_ttl_s=%r", raw_ttl)
+        jwt_ttl_s = DEFAULT_TTL
+    env_ttl = os.environ.get("RP_JWT_TTL")
+    if env_ttl:
+        try:
+            jwt_ttl_s = int(env_ttl)
+        except ValueError:
+            logger.warning("Ignoring invalid RP_JWT_TTL=%r", env_ttl)
+    if jwt_ttl_s <= 0:
+        logger.warning("Ignoring non-positive JWT TTL %ss, using %ss", jwt_ttl_s, DEFAULT_TTL)
+        jwt_ttl_s = DEFAULT_TTL
+    if jwt_ttl_s < MIN_JWT_TTL_S:
+        logger.warning("JWT TTL %ss is below the %ss minimum, using %ss",
+                       jwt_ttl_s, MIN_JWT_TTL_S, MIN_JWT_TTL_S)
+        jwt_ttl_s = MIN_JWT_TTL_S
 
     @app.middleware("http")
     async def authorize_http(request: Request, call_next):
@@ -386,9 +415,10 @@ def create_app(config: dict) -> FastAPI:
             return False
         return True
 
-    async def session_watchdog(ws, session, token):
+    async def session_watchdog(ws, session, token_getter):
         while True:
             await asyncio.sleep(0.05)
+            token = token_getter()
             try:
                 access.verify(token, "read")
                 if lease.owner == session:
@@ -818,7 +848,7 @@ def create_app(config: dict) -> FastAPI:
                 await _auth_fail(ws, "server identity unavailable")
                 return
             try:
-                first = await asyncio.wait_for(ws.receive_json(), 10)
+                first = await asyncio.wait_for(ws.receive_json(), CHALLENGE_TTL_S)
             except Exception:
                 await _auth_fail(ws, "auth request required")
                 return
@@ -834,7 +864,7 @@ def create_app(config: dict) -> FastAPI:
             await ws.send_json({"type": "challenge", "challenge_code": challenge,
                                 "timestamp": _now_ms()})
             try:
-                response = await asyncio.wait_for(ws.receive_json(), 10)
+                response = await asyncio.wait_for(ws.receive_json(), CHALLENGE_TTL_S)
             except Exception:
                 await _auth_fail(ws, "challenge response timeout")
                 return
@@ -849,12 +879,20 @@ def create_app(config: dict) -> FastAPI:
             if "read" not in scopes:
                 await _auth_fail(ws, "read scope required")
                 return
-            session_token, expires_ms = issue_token(jwt_key, app_key_id, scopes)
+            session_token, expires_ms = issue_token(jwt_key, app_key_id, scopes,
+                                                    ttl=jwt_ttl_s)
         await ws.send_json({"type": "auth_result", "ok": True,
                             "token": session_token, "expires_at": expires_ms,
+                            "expires_in_ms": _expires_in_ms(expires_ms),
                             "protocol_version": PROTOCOL_VERSION,
                             "features": list(PROTOCOL_FEATURES)})
         logger.info("JSON WSS authenticated: app=%s", app_key_id, extra={"event_type": "auth"})
+
+        # Lease is keyed by connection, not token, so replacing the session JWT
+        # in-band does not disturb control. Only the newest token is kept.
+        session_auth = {"token": session_token, "expires_ms": expires_ms,
+                        "issued_mono": time.monotonic(), "compensated": False}
+        pending_challenge = {"code": None, "app_key_id": None, "at": 0.0}
 
         queue: asyncio.Queue = asyncio.Queue(maxsize=256)
         telemetry.add_client(queue)
@@ -871,13 +909,92 @@ def create_app(config: dict) -> FastAPI:
 
         send_task = asyncio.create_task(sender())
         session = secrets.token_hex(16)
-        watch_task = asyncio.create_task(session_watchdog(ws, session, session_token))
+        watch_task = asyncio.create_task(
+            session_watchdog(ws, session, lambda: session_auth["token"]))
 
         def claims_for(msg: dict) -> dict:
-            token = str(msg.get("token") or session_token)
-            if token != session_token:
-                raise AuthError("INVALID_TOKEN", "token must belong to this session")
-            return access.verify(token)
+            token = str(msg.get("token") or session_auth["token"])
+            if direct_token is not None:
+                # Service tokens are not JWTs and cannot be renewed or swapped.
+                if token != direct_token:
+                    raise AuthError("INVALID_TOKEN", "token must belong to this session")
+                return access.verify(token)
+            claims = access.verify(token)
+            if str(claims.get("sub", "")) != app_key_id:
+                raise AuthError("INVALID_TOKEN", "token was issued for another app")
+            return claims
+
+        async def renewal_reject(reason: str) -> bool:
+            await ws.send_json({"type": "auth_result", "ok": False,
+                                "renew": True, "reason": reason})
+            return True
+
+        async def renewal_message(msg: dict) -> bool:
+            """Handle one in-band renewal message; False if msg is not one.
+
+            Failure never closes the socket itself: the old token stays usable
+            until it expires, so a failed renewal cannot drop control before then.
+            """
+            kind = msg.get("type")
+            if kind not in ("auth_request", "challenge_response"):
+                return False
+            if direct_token is not None or jwt_key is None:
+                return await renewal_reject("renewal needs a paired app key")
+            if kind == "auth_request":
+                key_id = str(msg.get("device_id", "") or "").strip()
+                if key_id != app_key_id:
+                    return await renewal_reject("renewal must use the session app key")
+                app = pairing.get_app(key_id)
+                if not app or app.get("revoked"):
+                    return await renewal_reject("app key is not paired or was revoked")
+                presented = str(msg.get("token") or session_auth["token"])
+                try:
+                    presented_claims = access.verify(presented)
+                except AuthError as exc:
+                    return await renewal_reject(str(exc))
+                if time.monotonic() - session_auth["issued_mono"] < jwt_ttl_s / 2:
+                    # Before TTL/2 only a client holding an older (starved) token
+                    # may renew, and only once per issuance: covers a lost reply
+                    # without letting one session mint tokens continuously.
+                    older = (int(presented_claims["exp"]) * 1000
+                             < session_auth["expires_ms"])
+                    if not older or session_auth["compensated"]:
+                        return await renewal_reject("renewal requested too early")
+                    session_auth["compensated"] = True
+                else:
+                    session_auth["compensated"] = False
+                pending_challenge.update(code=secrets.token_hex(16), app_key_id=key_id,
+                                         at=time.monotonic())
+                await ws.send_json({"type": "challenge",
+                                    "challenge_code": pending_challenge["code"],
+                                    "timestamp": _now_ms()})
+                return True
+            code = pending_challenge["code"]
+            key_id = pending_challenge["app_key_id"]
+            issued_at = pending_challenge["at"]
+            pending_challenge.update(code=None, app_key_id=None, at=0.0)
+            if (not code or key_id != app_key_id
+                    or time.monotonic() - issued_at > CHALLENGE_TTL_S):
+                return await renewal_reject("no unexpired challenge for this session")
+            app = pairing.get_app(key_id)
+            if (not app or app.get("revoked")
+                    or not verify_app_signature(app, f"{key_id}:{code}",
+                                                str(msg.get("signature", "")))):
+                return await renewal_reject("invalid challenge signature")
+            scopes = list(app.get("scopes", []))
+            if "read" not in scopes:
+                return await renewal_reject("read scope required")
+            token, expires_ms = issue_token(jwt_key, key_id, scopes, ttl=jwt_ttl_s)
+            session_auth.update(token=token, expires_ms=expires_ms,
+                                issued_mono=time.monotonic())
+            await ws.send_json({"type": "auth_result", "ok": True, "renew": True,
+                                "token": token, "expires_at": expires_ms,
+                                "expires_in_ms": _expires_in_ms(expires_ms),
+                                "protocol_version": PROTOCOL_VERSION,
+                                "features": list(PROTOCOL_FEATURES)})
+            logger.info("JSON WSS token renewed: app=%s", key_id,
+                        extra={"event_type": "auth"})
+            return True
 
         try:
             while True:
@@ -891,15 +1008,18 @@ def create_app(config: dict) -> FastAPI:
                     break
                 kind = msg.get("type")
                 try:
-                    if await lease_message(ws, session, session_token, msg):
+                    if await renewal_message(msg):
+                        continue
+                    if await lease_message(ws, session, session_auth["token"], msg):
                         continue
                     if kind == "control":
-                        await guarded_dispatch(session, session_token, control_envelope(msg))
+                        await guarded_dispatch(session, session_auth["token"],
+                                               control_envelope(msg))
                     elif kind == "stop":
                         status = str(msg.get("status", ""))
                         request_id = str(msg.get("request_id", "") or secrets.token_hex(8))
                         if status == "request":
-                            access.verify(session_token, "control")
+                            access.verify(session_auth["token"], "control")
                             try:
                                 await lease.stop(latch=True)
                                 lease_holders.discard(session)
@@ -916,7 +1036,7 @@ def create_app(config: dict) -> FastAPI:
                                     "confirmed": False, "reason": str(exc),
                                     "timestamp": _now_ms()})
                         elif status == "clear":
-                            access.verify(session_token, "control")
+                            access.verify(session_auth["token"], "control")
                             await lease.clear_stop()
                             await ws.send_json({"type": "stop", "status": "cleared",
                                                 "request_id": request_id,
@@ -924,7 +1044,8 @@ def create_app(config: dict) -> FastAPI:
                                                 "reason": "software stop latch cleared",
                                                 "timestamp": _now_ms()})
                     elif kind == "skill_action":
-                        await guarded_dispatch(session, session_token, skill_envelope(msg))
+                        await guarded_dispatch(session, session_auth["token"],
+                                               skill_envelope(msg))
                         request_id = str(msg.get("request_id", ""))
                         await ws.send_json({"type": "skill_action_ack_received",
                                             "request_id": request_id,
@@ -984,7 +1105,7 @@ def create_app(config: dict) -> FastAPI:
 
         send_task = asyncio.create_task(sender())
         session = secrets.token_hex(16)
-        watch_task = asyncio.create_task(session_watchdog(ws, session, token))
+        watch_task = asyncio.create_task(session_watchdog(ws, session, lambda: token))
         try:
             await ws.send_bytes(CODEC.encode(
                 _conn_envelope(True, hardware_ready())))

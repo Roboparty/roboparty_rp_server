@@ -16,8 +16,8 @@ import logging
 import secrets
 import time
 
-from ..auth.app_auth import AuthError, issue_token, verify_app_signature
-from ..protocol import PROTOCOL_FEATURES, PROTOCOL_VERSION
+from ...auth.app_auth import AuthError, issue_token, verify_app_signature
+from ...protocol import PROTOCOL_FEATURES, PROTOCOL_VERSION
 
 logger = logging.getLogger("rp_server.transport")
 

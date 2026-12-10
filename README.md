@@ -14,7 +14,7 @@ opt-in and uses the same control lease as WebSocket clients.
 ```
 proto/       roboparty.v1 contract (source of truth)   ← IDL
 protocol/    generated bindings + codec + handler      ← core abstraction
-transport/   WebSocket / Serial / Bluetooth / UDP      ← four transport channels
+transport/   WS / HTTP / Serial / Bluetooth / UDP      ← five transport channels
 drivers/     motors / imu / joy / policy               ← hardware drivers
 ```
 

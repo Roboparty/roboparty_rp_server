@@ -10,11 +10,14 @@ error pushes from :attr:`last_states` so the driver is not polled twice.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from typing import Optional
 
 from ..protocol.codec import Envelope
 from .common import now_ms
+
+logger = logging.getLogger("rp_server.telemetry")
 
 DEFAULT_STATE_HZ = 1
 DEFAULT_ERROR_HZ = 10
@@ -52,11 +55,23 @@ class MotorStateSource:
 
     async def run(self, broadcast):
         next_state = 0.0
+        # 从 True 起步：第一次读到空快照就要告警。
+        was_reporting_states = True
         while True:
             states = self.sample()
             now = time.monotonic()
             if now >= next_state:
-                self.last_message = self._message(states)
-                await broadcast(self.last_message)
+                if states:
+                    if not was_reporting_states:
+                        logger.info("motor telemetry resumed")
+                    # Keep the last good snapshot across a silent read, like
+                    # ImuSource and BatterySource do.
+                    self.last_message = self._message(states)
+                    await broadcast(self.last_message)
+                elif was_reporting_states:
+                    # An empty snapshot would leave the oneof body unset, so the
+                    # envelope would carry nothing but a header.
+                    logger.warning("motor telemetry empty; not broadcasting")
+                was_reporting_states = bool(states)
                 next_state = now + self.state_period
             await asyncio.sleep(self.sample_period)

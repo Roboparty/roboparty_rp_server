@@ -40,7 +40,7 @@ board, `grpcio-tools` on the build host). The generated bindings under
 | GET | `/identity` | Public robot identity: `serial`, `model`, `machineId` (SN/model from TUI), plus the Ed25519 device key's `spkiSha256`/`devicePublicKey` (cached 60s) |
 | GET | `/api/status` | Full hardware snapshot |
 | GET | `/sysinfo` | CPU / memory / load |
-| WS | `/ws` | Bearer authentication; protobuf binary commands and JSON lease management |
+| WS | `/ws` | Protobuf binary control/telemetry plus a JSON control plane; Bearer at connect **or** in-band app-key challenge |
 | WS | `/ws-json` | App/diagnostic JSON control/telemetry; Bearer token or app-key challenge; v2 requires WSS |
 
 ### Pairing (v2 URI / TLS pin)
@@ -59,10 +59,10 @@ board, `grpcio-tools` on the build host). The generated bindings under
 - `POST /pair/code`, `GET /pair/apps`, `POST /pair/revoke` are localhost-only;
   `POST /pair/register` is LAN-facing but requires the code and is rate-limited.
 
-### WSS / JSON app gateway
+### WSS / JSON gateway
 
-- `/ws-json` keeps the app's existing JSON packet shapes and translates them to
-  `Envelope` internally.
+- `/ws-json` is the legacy JSON endpoint, kept for local-service and MCP
+  clients. It translates the old JSON packet shapes to `Envelope` internally.
   `left_stick_x/y` is mirrored onto `AXIS_RX/RY` when the right stick is centered,
   so the app's primary touch stick drives translation.
 - Auth: a valid `Authorization: Bearer` (local service token or unrevoked App
@@ -89,12 +89,19 @@ board, `grpcio-tools` on the build host). The generated bindings under
   `admin` for writes. `/health` and `/identity` are public; pairing endpoints
   retain their local-operator/one-time-code checks. Forwarded client addresses
   are disabled in the bundled server entrypoint.
-- `/ws` requires the same Bearer header at connection time. Use a paired App JWT
-  or configure a random `RP_SERVICE_TOKEN` of at least 32 characters in the
-  protected service environment. Native clients use the same token. Default
-  `auth.service_scopes` are `[read, control, admin]` so the local MCP service can
-  use `reset`; drop `admin` when it is not needed. Never put tokens in URLs. Use
-  TLS for network deployment.
+- `/ws` accepts the same Bearer header at connection time, and otherwise
+  authenticates in-band over JSON text frames with the signed app-key challenge.
+  A presented-but-invalid Bearer is still fatal: the server rejects the
+  handshake before `accept()`, which clients see as HTTP 403. `roboparty.v2.proto`
+  must be offered as a WebSocket subprotocol. The server authorises from the
+  session token and ignores any `token` carried in an individual message — the
+  one exception is the in-band renewal `auth_request`, whose `token` is the
+  presented credential. Use a
+  paired App JWT or configure a random `RP_SERVICE_TOKEN` of at least 32
+  characters in the protected service environment. Native clients use the same
+  token. Default `auth.service_scopes` are `[read, control, admin]` so the local
+  MCP service can use `reset`; drop `admin` when it is not needed. Never put
+  tokens in URLs. Use TLS for network deployment.
 - `/ws-json` accepts a valid Bearer directly and keeps the signed challenge as a
   fallback. Tokens are session-bound; expiry, pairing revocation and reduced
   local permissions are rechecked during sessions.

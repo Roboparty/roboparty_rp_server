@@ -1,3 +1,19 @@
+roboparty-rp-server (1.7.0-1) unstable; urgency=medium
+
+  * /ws now also authenticates in-band over JSON text frames, so the Android
+    app can use the protobuf endpoint with its paired app key. A Bearer header
+    at connect is still accepted, and /ws-json is unchanged.
+  * Auth, in-band renewal and session token state move to transport/ws_auth.py
+    and are shared by both WebSocket endpoints.
+  * /ws accepts skill actions on the JSON text plane and drops telemetry
+    envelopes that carry no body.
+  * Motor telemetry no longer broadcasts a body-less envelope when the driver
+    reports no states.
+  * Renew paired-app JWTs in-band over /ws-json.
+  * Publish joy state on packet arrival instead of polling every 20 ms.
+
+ -- liyihc <liyihc@outlook.com>  Thu, 10 Dec 2026 13:20:00 +0800
+
 roboparty-rp-server (1.6.3-1) unstable; urgency=medium
 
   * Add rp_server.joy_bridge and the rp-joy-bridge service. The server process

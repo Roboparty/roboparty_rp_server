@@ -20,12 +20,14 @@ from fastapi.responses import JSONResponse
 from google.protobuf.json_format import MessageToDict
 
 from .. import __version__
-from ..auth.app_auth import AuthError, DEFAULT_TTL, issue_token, verify_app_signature
+from ..auth.app_auth import AuthError, DEFAULT_TTL, issue_token
 from ..auth.access import AccessPolicy
 from ..auth.device_key import DEFAULT_PATH, identity_fields, load_or_create
 from ..auth.pairing import PairingError, PairingManager
 from ..auth.tls import cert_spki_sha256
 from .json_gateway import control_envelope, skill_envelope, telemetry_json
+from .ws_auth import (JsonAuthSession, auth_fail as _auth_fail, auth_result,
+                      handshake, now_ms as _now_ms)
 from ..protocol import PROTOCOL_FEATURES, PROTOCOL_VERSION
 from ..protocol.codec import CODEC, Envelope
 from ..protocol.handler import CommandHandler
@@ -60,20 +62,10 @@ packet_logger = logging.getLogger("rp_server.packets")
 
 # Paired-app JWTs shorter than this leave no room for 2/3 renewal + retries.
 MIN_JWT_TTL_S = 60
-CHALLENGE_TTL_S = 10  # seconds to answer a challenge (handshake and renewal)
 
 
 def _missing_hardware(status: dict[str, bool], required: tuple[str, ...]) -> list[str]:
     return [name for name in required if not status.get(name, False)]
-
-
-def _now_ms() -> int:
-    return time.time_ns() // 1_000_000
-
-
-def _expires_in_ms(expires_ms: int) -> int:
-    """Remaining lifetime in ms; 0 for non-expiring service-token sessions."""
-    return max(0, expires_ms - _now_ms()) if expires_ms else 0
 
 
 def _conn_envelope(connected: bool, hardware_ok: bool) -> Envelope:
@@ -414,6 +406,30 @@ def create_app(config: dict) -> FastAPI:
         else:
             return False
         return True
+
+    async def skill_action_message(ws, session, token, msg):
+        """JSON skill_action plus its two-phase ack; False if msg is not one."""
+        if msg.get("type") != "skill_action":
+            return False
+        await guarded_dispatch(session, token, skill_envelope(msg))
+        request_id = str(msg.get("request_id", ""))
+        await ws.send_json({"type": "skill_action_ack_received",
+                            "request_id": request_id, "timestamp": _now_ms()})
+        # There is no skill executor yet: never claim physical completion.
+        logger.info("skill action unsupported: request=%s", request_id,
+                    extra={"event_type": "skill"})
+        await ws.send_json({"type": "skill_action_ack_completed",
+                            "request_id": request_id, "status": "unsupported",
+                            "execution_time_ms": 0, "timestamp": _now_ms()})
+        return True
+
+    async def _send_text_error(ws, code: str, message: str) -> bool:
+        """Send a JSON error frame; False when the socket is already gone."""
+        try:
+            await ws.send_json({"type": "error", "code": code, "message": message})
+            return True
+        except (WebSocketDisconnect, RuntimeError):
+            return False
 
     async def session_watchdog(ws, session, token_getter):
         while True:
@@ -816,17 +832,6 @@ def create_app(config: dict) -> FastAPI:
     # JSON WebSocket gateway for the legacy-style app (WSS when TLS is on)
     # ------------------------------------------------------------------
 
-    async def _auth_fail(ws: WebSocket, reason: str):
-        logger.warning("auth failed: %s", reason, extra={"event_type": "auth"})
-        try:
-            await ws.send_json({"type": "auth_result", "ok": False, "reason": reason})
-        except Exception:
-            pass
-        try:
-            await ws.close(code=1008)
-        except Exception:
-            pass
-
     @app.websocket("/ws-json")
     async def ws_json(ws: WebSocket):
         await ws.accept()
@@ -844,55 +849,21 @@ def create_app(config: dict) -> FastAPI:
             expires_ms = 0
             app_key_id = "local-service"
         else:
-            if jwt_key is None:
-                await _auth_fail(ws, "server identity unavailable")
+            result = await handshake(ws, ws.receive_json, access=access,
+                                     pairing=pairing, jwt_key=jwt_key)
+            if result is None:
                 return
-            try:
-                first = await asyncio.wait_for(ws.receive_json(), CHALLENGE_TTL_S)
-            except Exception:
-                await _auth_fail(ws, "auth request required")
-                return
-            if not isinstance(first, dict) or first.get("type") != "auth_request":
-                await _auth_fail(ws, "auth request required")
-                return
-            app_key_id = str(first.get("device_id", "")).strip()
-            app = pairing.get_app(app_key_id) if app_key_id else None
-            if not app or app.get("revoked"):
-                await _auth_fail(ws, "app key is not paired or was revoked")
-                return
-            challenge = secrets.token_hex(16)
-            await ws.send_json({"type": "challenge", "challenge_code": challenge,
-                                "timestamp": _now_ms()})
-            try:
-                response = await asyncio.wait_for(ws.receive_json(), CHALLENGE_TTL_S)
-            except Exception:
-                await _auth_fail(ws, "challenge response timeout")
-                return
-            if (not isinstance(response, dict)
-                    or response.get("type") != "challenge_response"
-                    or str(response.get("device_id", "")) != app_key_id
-                    or not verify_app_signature(app, f"{app_key_id}:{challenge}",
-                                                str(response.get("signature", "")))):
-                await _auth_fail(ws, "invalid challenge signature")
-                return
-            scopes = list(app.get("scopes", []))
-            if "read" not in scopes:
-                await _auth_fail(ws, "read scope required")
-                return
+            app_key_id, scopes = result
             session_token, expires_ms = issue_token(jwt_key, app_key_id, scopes,
                                                     ttl=jwt_ttl_s)
-        await ws.send_json({"type": "auth_result", "ok": True,
-                            "token": session_token, "expires_at": expires_ms,
-                            "expires_in_ms": _expires_in_ms(expires_ms),
-                            "protocol_version": PROTOCOL_VERSION,
-                            "features": list(PROTOCOL_FEATURES)})
+        await ws.send_json(auth_result(session_token, expires_ms))
         logger.info("JSON WSS authenticated: app=%s", app_key_id, extra={"event_type": "auth"})
 
-        # Lease is keyed by connection, not token, so replacing the session JWT
-        # in-band does not disturb control. Only the newest token is kept.
-        session_auth = {"token": session_token, "expires_ms": expires_ms,
-                        "issued_mono": time.monotonic(), "compensated": False}
-        pending_challenge = {"code": None, "app_key_id": None, "at": 0.0}
+        auth_session = JsonAuthSession(ws=ws, access=access, pairing=pairing,
+                                       jwt_key=jwt_key, jwt_ttl_s=jwt_ttl_s,
+                                       app_key_id=app_key_id, token=session_token,
+                                       expires_ms=expires_ms,
+                                       direct_token=direct_token, label="JSON WSS")
 
         queue: asyncio.Queue = asyncio.Queue(maxsize=256)
         telemetry.add_client(queue)
@@ -910,91 +881,7 @@ def create_app(config: dict) -> FastAPI:
         send_task = asyncio.create_task(sender())
         session = secrets.token_hex(16)
         watch_task = asyncio.create_task(
-            session_watchdog(ws, session, lambda: session_auth["token"]))
-
-        def claims_for(msg: dict) -> dict:
-            token = str(msg.get("token") or session_auth["token"])
-            if direct_token is not None:
-                # Service tokens are not JWTs and cannot be renewed or swapped.
-                if token != direct_token:
-                    raise AuthError("INVALID_TOKEN", "token must belong to this session")
-                return access.verify(token)
-            claims = access.verify(token)
-            if str(claims.get("sub", "")) != app_key_id:
-                raise AuthError("INVALID_TOKEN", "token was issued for another app")
-            return claims
-
-        async def renewal_reject(reason: str) -> bool:
-            await ws.send_json({"type": "auth_result", "ok": False,
-                                "renew": True, "reason": reason})
-            return True
-
-        async def renewal_message(msg: dict) -> bool:
-            """Handle one in-band renewal message; False if msg is not one.
-
-            Failure never closes the socket itself: the old token stays usable
-            until it expires, so a failed renewal cannot drop control before then.
-            """
-            kind = msg.get("type")
-            if kind not in ("auth_request", "challenge_response"):
-                return False
-            if direct_token is not None or jwt_key is None:
-                return await renewal_reject("renewal needs a paired app key")
-            if kind == "auth_request":
-                key_id = str(msg.get("device_id", "") or "").strip()
-                if key_id != app_key_id:
-                    return await renewal_reject("renewal must use the session app key")
-                app = pairing.get_app(key_id)
-                if not app or app.get("revoked"):
-                    return await renewal_reject("app key is not paired or was revoked")
-                presented = str(msg.get("token") or session_auth["token"])
-                try:
-                    presented_claims = access.verify(presented)
-                except AuthError as exc:
-                    return await renewal_reject(str(exc))
-                if time.monotonic() - session_auth["issued_mono"] < jwt_ttl_s / 2:
-                    # Before TTL/2 only a client holding an older (starved) token
-                    # may renew, and only once per issuance: covers a lost reply
-                    # without letting one session mint tokens continuously.
-                    older = (int(presented_claims["exp"]) * 1000
-                             < session_auth["expires_ms"])
-                    if not older or session_auth["compensated"]:
-                        return await renewal_reject("renewal requested too early")
-                    session_auth["compensated"] = True
-                else:
-                    session_auth["compensated"] = False
-                pending_challenge.update(code=secrets.token_hex(16), app_key_id=key_id,
-                                         at=time.monotonic())
-                await ws.send_json({"type": "challenge",
-                                    "challenge_code": pending_challenge["code"],
-                                    "timestamp": _now_ms()})
-                return True
-            code = pending_challenge["code"]
-            key_id = pending_challenge["app_key_id"]
-            issued_at = pending_challenge["at"]
-            pending_challenge.update(code=None, app_key_id=None, at=0.0)
-            if (not code or key_id != app_key_id
-                    or time.monotonic() - issued_at > CHALLENGE_TTL_S):
-                return await renewal_reject("no unexpired challenge for this session")
-            app = pairing.get_app(key_id)
-            if (not app or app.get("revoked")
-                    or not verify_app_signature(app, f"{key_id}:{code}",
-                                                str(msg.get("signature", "")))):
-                return await renewal_reject("invalid challenge signature")
-            scopes = list(app.get("scopes", []))
-            if "read" not in scopes:
-                return await renewal_reject("read scope required")
-            token, expires_ms = issue_token(jwt_key, key_id, scopes, ttl=jwt_ttl_s)
-            session_auth.update(token=token, expires_ms=expires_ms,
-                                issued_mono=time.monotonic())
-            await ws.send_json({"type": "auth_result", "ok": True, "renew": True,
-                                "token": token, "expires_at": expires_ms,
-                                "expires_in_ms": _expires_in_ms(expires_ms),
-                                "protocol_version": PROTOCOL_VERSION,
-                                "features": list(PROTOCOL_FEATURES)})
-            logger.info("JSON WSS token renewed: app=%s", key_id,
-                        extra={"event_type": "auth"})
-            return True
+            session_watchdog(ws, session, lambda: auth_session.token))
 
         try:
             while True:
@@ -1002,24 +889,24 @@ def create_app(config: dict) -> FastAPI:
                 if not isinstance(msg, dict):
                     continue
                 try:
-                    claims_for(msg)
+                    auth_session.claims_for(msg)
                 except AuthError:
                     await _auth_fail(ws, "token expired or invalid")
                     break
                 kind = msg.get("type")
                 try:
-                    if await renewal_message(msg):
+                    if await auth_session.renewal_message(msg):
                         continue
-                    if await lease_message(ws, session, session_auth["token"], msg):
+                    if await lease_message(ws, session, auth_session.token, msg):
                         continue
                     if kind == "control":
-                        await guarded_dispatch(session, session_auth["token"],
+                        await guarded_dispatch(session, auth_session.token,
                                                control_envelope(msg))
                     elif kind == "stop":
                         status = str(msg.get("status", ""))
                         request_id = str(msg.get("request_id", "") or secrets.token_hex(8))
                         if status == "request":
-                            access.verify(session_auth["token"], "control")
+                            access.verify(auth_session.token, "control")
                             try:
                                 await lease.stop(latch=True)
                                 lease_holders.discard(session)
@@ -1036,7 +923,7 @@ def create_app(config: dict) -> FastAPI:
                                     "confirmed": False, "reason": str(exc),
                                     "timestamp": _now_ms()})
                         elif status == "clear":
-                            access.verify(session_auth["token"], "control")
+                            access.verify(auth_session.token, "control")
                             await lease.clear_stop()
                             await ws.send_json({"type": "stop", "status": "cleared",
                                                 "request_id": request_id,
@@ -1044,19 +931,7 @@ def create_app(config: dict) -> FastAPI:
                                                 "reason": "software stop latch cleared",
                                                 "timestamp": _now_ms()})
                     elif kind == "skill_action":
-                        await guarded_dispatch(session, session_auth["token"],
-                                               skill_envelope(msg))
-                        request_id = str(msg.get("request_id", ""))
-                        await ws.send_json({"type": "skill_action_ack_received",
-                                            "request_id": request_id,
-                                            "timestamp": _now_ms()})
-                        # There is no skill executor yet: never claim physical completion.
-                        logger.info("skill action unsupported: request=%s", request_id,
-                                    extra={"event_type": "skill"})
-                        await ws.send_json({"type": "skill_action_ack_completed",
-                                            "request_id": request_id,
-                                            "status": "unsupported", "execution_time_ms": 0,
-                                            "timestamp": _now_ms()})
+                        await skill_action_message(ws, session, auth_session.token, msg)
                 except (AuthError, ControlError) as exc:
                     await ws.send_json({"type": "error", "code": exc.code, "message": str(exc)})
         except WebSocketDisconnect:
@@ -1077,27 +952,65 @@ def create_app(config: dict) -> FastAPI:
 
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket):
-        try:
-            token = access.bearer(ws.headers.get("authorization"))
-            access.verify(token, "read")
-        except AuthError:
-            await ws.close(code=1008)
-            return
-        client_addr = ws.client.host if ws.client else "unknown"
         subprotocols = ws.scope.get("subprotocols") or []
         if "roboparty.v2.proto" not in subprotocols:
             await ws.close(code=1002)
             return
+        # Bearer stays optional: the app authenticates in-band over JSON text
+        # frames, like /ws-json. A presented-but-invalid header is still fatal.
+        direct_token = None
+        header = ws.headers.get("authorization")
+        if header:
+            try:
+                direct_token = access.bearer(header)
+                access.verify(direct_token, "read")
+            except AuthError:
+                await ws.close(code=1008)
+                return
+        client_addr = ws.client.host if ws.client else "unknown"
         logger.info("WebSocket 连接建立: %s", client_addr, extra={"event_type": "connection"})
         connect_time = time.time()
 
         await ws.accept(subprotocol="roboparty.v2.proto")
+
+        async def read_json():
+            message = await ws.receive()
+            if message["type"] == "websocket.disconnect":
+                raise WebSocketDisconnect
+            frame = message.get("text")
+            if frame is None:
+                raise ValueError("expected a JSON text frame")
+            return json.loads(frame)
+
+        if direct_token is None:
+            result = await handshake(ws, read_json, access=access,
+                                     pairing=pairing, jwt_key=jwt_key)
+            if result is None:
+                return
+            app_key_id, scopes = result
+            session_token, expires_ms = issue_token(jwt_key, app_key_id, scopes,
+                                                    ttl=jwt_ttl_s)
+            await ws.send_json(auth_result(session_token, expires_ms))
+            logger.info("WS authenticated: app=%s", app_key_id, extra={"event_type": "auth"})
+        else:
+            app_key_id, session_token, expires_ms = "local-service", direct_token, 0
+        auth_session = JsonAuthSession(ws=ws, access=access, pairing=pairing,
+                                       jwt_key=jwt_key, jwt_ttl_s=jwt_ttl_s,
+                                       app_key_id=app_key_id, token=session_token,
+                                       expires_ms=expires_ms,
+                                       direct_token=direct_token, label="WS")
+
         q: asyncio.Queue = asyncio.Queue(maxsize=256)
         telemetry.add_client(q)
 
         async def sender():
             while True:
                 env = await q.get()
+                # A body-less envelope carries only a header; /ws-json already
+                # drops these, so keep both endpoints consistent.
+                if env.WhichOneof("body") is None:
+                    logger.debug("WS: dropping body-less telemetry envelope")
+                    continue
                 try:
                     await ws.send_bytes(CODEC.encode(env))
                 except Exception:
@@ -1105,7 +1018,8 @@ def create_app(config: dict) -> FastAPI:
 
         send_task = asyncio.create_task(sender())
         session = secrets.token_hex(16)
-        watch_task = asyncio.create_task(session_watchdog(ws, session, lambda: token))
+        watch_task = asyncio.create_task(
+            session_watchdog(ws, session, lambda: auth_session.token))
         try:
             await ws.send_bytes(CODEC.encode(
                 _conn_envelope(True, hardware_ready())))
@@ -1116,11 +1030,29 @@ def create_app(config: dict) -> FastAPI:
                 if message.get("text") is not None:
                     try:
                         msg = json.loads(message["text"])
-                        if not isinstance(msg, dict) or not await lease_message(ws, session, token, msg):
-                            raise ControlError("INVALID_MESSAGE", "expected lease or heartbeat message")
+                        if not isinstance(msg, dict):
+                            raise ControlError("INVALID_MESSAGE", "expected a JSON object")
+                        if await auth_session.renewal_message(msg):
+                            continue
+                        if await lease_message(ws, session, auth_session.token, msg):
+                            continue
+                        if not await skill_action_message(ws, session, auth_session.token, msg):
+                            raise ControlError(
+                                "INVALID_MESSAGE",
+                                "expected lease, heartbeat, auth or skill_action message")
                     except (ValueError, AuthError, ControlError) as exc:
-                        await ws.send_json({"type": "error", "code": getattr(exc, "code", "INVALID_MESSAGE"),
-                                            "message": str(exc)})
+                        if not await _send_text_error(
+                                ws, getattr(exc, "code", "INVALID_MESSAGE"), str(exc)):
+                            break
+                    except WebSocketDisconnect:
+                        raise
+                    except Exception:
+                        # Still answer: a silent failure would leave the app
+                        # waiting on its deferred until it times out.
+                        logger.warning("WS 文本帧处理失败", exc_info=True,
+                                       extra={"event_type": "command"})
+                        if not await _send_text_error(ws, "INTERNAL", "internal error"):
+                            break
                     continue
                 raw = message.get("bytes")
                 if raw is None:
@@ -1136,7 +1068,7 @@ def create_app(config: dict) -> FastAPI:
                 if body is None:
                     continue
                 try:
-                    for resp in await guarded_dispatch(session, token, env):
+                    for resp in await guarded_dispatch(session, auth_session.token, env):
                         await ws.send_bytes(CODEC.encode(resp))
                 except (AuthError, ControlError) as exc:
                     await ws.send_json({"type": "error", "code": exc.code, "message": str(exc)})

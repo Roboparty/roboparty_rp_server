@@ -1,9 +1,36 @@
 #!/bin/bash
 set -e
 
+# rp-server runs as robo (see the unit): FastDDS shared memory is per-uid and
+# the policy it launches must be the same user as rp-joy-bridge / inference.
+if ! id robo >/dev/null 2>&1; then
+    echo "roboparty-rp-server: user robo is missing; the unit expects User=robo" >&2
+fi
+# The service has to traverse /etc/rp-server and own the credentials it
+# generates there (device.key, tls.*, apps.json).
+if [ -d /etc/rp-server ]; then
+    chmod 0755 /etc/rp-server || true
+fi
+install -d -o robo -g robo -m 0700 /etc/rp-server/auth ||
+    echo "roboparty-rp-server: cannot create /etc/rp-server/auth for robo" >&2
+chown -R robo:robo /etc/rp-server/auth ||
+    echo "roboparty-rp-server: cannot hand /etc/rp-server/auth to robo" >&2
+# A root-era instance may have created this lock with 0640 root:root; robo has
+# to open the same inode, so hand it over instead of replacing the file.
+if [ -f /dev/shm/roboparty-control.lock ] && [ ! -L /dev/shm/roboparty-control.lock ]; then
+    chown robo:robo /dev/shm/roboparty-control.lock || true
+fi
+
 systemctl daemon-reload || true
 systemctl enable rp-server.service || true
-systemctl start rp-server.service || true
+# On upgrade the old process keeps running as root; restart it so User=,
+# StateDirectory= and --log-dir take effect.
+if systemctl is-active --quiet rp-server.service; then
+    systemctl restart rp-server.service ||
+        echo "roboparty-rp-server: restart failed; check journalctl -u rp-server" >&2
+else
+    systemctl start rp-server.service || true
+fi
 # PRD 5.8: legacy Bluetooth provisioning is fail-closed. It stays installed
 # but disabled; opt in explicitly with /etc/rp-server/enable-btwifi.
 systemctl disable --now rp-btwifi.service || true

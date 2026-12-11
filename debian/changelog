@@ -1,3 +1,25 @@
+roboparty-rp-server (1.7.3-1) unstable; urgency=medium
+
+  * rp-server: run as robo instead of root. FastDDS local discovery uses
+    per-uid shared memory and the unit launches start_robot.sh itself, so the
+    service has to share the user of rp-joy-bridge and the inference nodes.
+    Only CAN read probing still needs a capability (CAP_NET_RAW); the unit
+    keeps the realtime-scheduling and memlock limits the CAN threads need.
+  * Move file logs, telemetry segments and the log upload spool into systemd's
+    StateDirectory (/var/lib/roboparty-rp-server) instead of writing into the
+    /opt install tree, which is owned by dpkg.
+  * postinst: create and hand /etc/rp-server/auth to robo, and restart an
+    active unit, so the User= switch also applies on upgrade instead of only
+    on fresh installs.
+  * stop_robot.sh: stop requiring runuser when already running as the robot
+    user, wait for a real exit, and distinguish a confirmed exit from one that
+    pgrep/ps could not verify.
+  * postinst/gen-tls: take over a root-era /dev/shm control lock; generate TLS
+    material through a temporary file and hand it to robo, so re-generation
+    neither follows a stale symlink nor leaves the service unable to read it.
+
+ -- liyihc <liyihc@outlook.com>  Fri, 11 Dec 2026 14:33:57 +0800
+
 roboparty-rp-server (1.7.2-1) unstable; urgency=medium
 
   * Disable libuv io_uring so the cgroup v2 cpuset controller can be

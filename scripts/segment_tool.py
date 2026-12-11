@@ -26,7 +26,12 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DIR = Path(os.environ.get("RP_LOG_DIR", ROOT / "logs")) / "segments"
+# The packaged service keeps its logs in StateDirectory (systemd creates it and
+# hands it to the service user); on a source checkout fall back to the repo
+# default so `python3 scripts/segment_tool.py` keeps working.
+_PACKAGED_LOG_DIR = Path("/var/lib/roboparty-rp-server/logs")
+DEFAULT_LOG_DIR = _PACKAGED_LOG_DIR if _PACKAGED_LOG_DIR.is_dir() else ROOT / "logs"
+DEFAULT_DIR = Path(os.environ.get("RP_LOG_DIR") or DEFAULT_LOG_DIR) / "segments"
 
 
 def now() -> str:

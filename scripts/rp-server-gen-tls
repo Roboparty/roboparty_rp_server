@@ -15,7 +15,10 @@ import datetime
 import hashlib
 import ipaddress
 import os
+import shutil
 import socket
+import sys
+import tempfile
 from pathlib import Path
 
 from cryptography import x509
@@ -23,16 +26,49 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+SERVICE_DIR = Path("/etc/rp-server/auth")
+
+
+def _write_owned(path: Path, data: bytes, mode: int, chown_robo: bool) -> None:
+    """先写临时文件再替换，不跟随已有符号链接。"""
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as stream:
+            fd = -1
+            stream.write(data)
+        if chown_robo:
+            try:
+                shutil.chown(tmp, user="robo", group="robo")
+            except (LookupError, PermissionError):
+                print(f"警告：无法把 {path} 的属主改为 robo", file=sys.stderr)
+        os.replace(tmp, path)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out-dir", default="/etc/rp-server/auth")
+    parser.add_argument("--out-dir", default=str(SERVICE_DIR))
     parser.add_argument("--common-name", default="roboparty")
     parser.add_argument("--san", action="append", default=[])
     args = parser.parse_args(argv)
 
     out = Path(args.out_dir)
+    # 只接管服务自己的凭据目录；自定义 --out-dir 保留调用者原有的属主。
+    service_owned = Path(os.path.realpath(out)) == Path(os.path.realpath(SERVICE_DIR))
+    if service_owned and out.is_symlink():
+        print(f"错误：{out} 是符号链接，拒绝把它当作服务凭据目录", file=sys.stderr)
+        return 2
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if service_owned:
+        try:
+            shutil.chown(out, user="robo", group="robo")
+        except (LookupError, PermissionError):
+            print(f"警告：无法把 {out} 的属主改为 robo", file=sys.stderr)
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, args.common_name)])
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -70,14 +106,13 @@ def main(argv=None) -> int:
 
     cert_path = out / "tls.crt"
     key_path = out / "tls.key"
-    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        ))
+    _write_owned(cert_path, cert.public_bytes(serialization.Encoding.PEM), 0o640,
+                 service_owned)
+    _write_owned(key_path, key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ), 0o600, service_owned)
     spki = cert.public_key().public_bytes(
         serialization.Encoding.DER,
         serialization.PublicFormat.SubjectPublicKeyInfo,

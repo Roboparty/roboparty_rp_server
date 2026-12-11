@@ -308,6 +308,10 @@ package.
 - X5 has no BMS — `hardware.required: ["motors", "imu"]`
 - For `python3-evdev` use the official deb — do NOT pip install
 - rp_server and `start_robot.sh` compete for CAN bus — only one at a time
+- `rp-server` runs as `robo` (same user as `rp-joy-bridge` / inference) and
+  needs `CAP_NET_RAW` for CAN read probing plus `LimitRTPRIO`/`LimitMEMLOCK`
+  for the CAN threads; `/etc/rp-server/auth` must be owned by `robo` —
+  `debian/postinst` fixes the ownership on install/upgrade
 
 ---
 
@@ -357,6 +361,13 @@ The server writes both file logs and console output for production troubleshooti
 | `packets.log` | Packet log (raw data received over UDP/WebSocket) |
 | `policy.log` | inference/ros2 subprocess stdout+stderr |
 | `log-spool.sqlite3` | Durable structured-event spool for log_server upload |
+
+The directory defaults to `logs/` under the process working directory and is
+selected with `--log-dir`. The packaged unit runs as `robo` and passes
+`--log-dir "$RP_LOG_DIR"`, where `RP_LOG_DIR` defaults to
+`/var/lib/roboparty-rp-server/logs` (systemd's `StateDirectory=`); it can be
+overridden in `/etc/default/rp-server`. Telemetry segments and the upload spool
+live in the same tree.
 
 ### Startup arguments
 
@@ -482,11 +493,14 @@ logs/
 
 ### systemd deployment
 
-Under systemd, logs are also written to the journal:
+The unit runs as `robo`, the same user as `rp-joy-bridge` and the inference
+nodes (FastDDS discovers local participants over per-uid shared memory). It is
+granted `CAP_NET_RAW` for CAN read probing and keeps its mutable data in
+`/var/lib/roboparty-rp-server`. Logs are also written to the journal:
 
 ```bash
 journalctl -u rp-server -f
-tail -f ${ROBOOS_PREFIX:-/opt/roboparty}/share/roboparty-rp-server/logs/rp_server.log
+tail -f /var/lib/roboparty-rp-server/logs/rp_server.log
 ```
 
 ---

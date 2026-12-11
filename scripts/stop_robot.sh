@@ -71,12 +71,17 @@ if command -v ros2 >/dev/null 2>&1; then
         '{}' >/dev/null 2>&1 || true
 fi
 
-# 立即关闭 start_robot.sh 创建的 screen 会话。
-if [ -n "$RUN_USER" ] && command -v runuser >/dev/null 2>&1; then
-    runuser -u "$RUN_USER" -- screen -S inference_session -X quit \
-        >/dev/null 2>&1 || true
-    runuser -u "$RUN_USER" -- screen -S joy_session -X quit \
-        >/dev/null 2>&1 || true
+# 立即关闭 start_robot.sh 创建的 screen 会话（screen 会话按 uid 隔离）。
+if [ -n "$RUN_USER" ] && command -v screen >/dev/null 2>&1; then
+    quit_session() {
+        if [ "$(id -un)" = "$RUN_USER" ]; then
+            screen -S "$1" -X quit >/dev/null 2>&1 || true
+        elif [ "$(id -u)" -eq 0 ] && command -v runuser >/dev/null 2>&1; then
+            runuser -u "$RUN_USER" -- screen -S "$1" -X quit >/dev/null 2>&1 || true
+        fi
+    }
+    quit_session inference_session
+    quit_session joy_session
 fi
 
 # 给退出信号极短的处理时间。
@@ -89,7 +94,7 @@ pkill -TERM -f '[r]os2 launch .*inference' >/dev/null 2>&1 || true
 # 最新 deploy 的 isolated 模式由 realtime_run.py 管理；SIGTERM 让它进入
 # 清理路径，守护进程会恢复 CPU 隔离并释放 /run/roboparty-realtime.lock。
 # 不要对 realtime_run.py 使用 SIGKILL，否则守护进程也可能被一并杀掉。
-pkill -TERM -f '[r]ealtime_run.py' >/dev/null 2>&1 || true
+pkill -TERM -f '[r]ealtime_run\.py' >/dev/null 2>&1 || true
 
 sleep 0.3
 
@@ -111,4 +116,63 @@ if [ -e /run/roboparty-realtime.lock ] && command -v flock >/dev/null 2>&1; then
     [ "$released" = yes ] || echo "警告：实时隔离锁仍未释放，下一次启动可能等待" >&2
 fi
 
-echo "软件快速停止完成。"
+# 非 root 只能向同 uid 的进程发信号；跨用户的进程杀不掉时不能让调用方以为
+# "已停止"。僵尸进程等待父进程回收，不算存活。
+# 0=仍在运行，1=已退出，2=无法确认（pgrep/ps 本身失败，不能当成已退出）。
+any_target_alive() {
+    local pids rc pid state
+    pids=$(pgrep "$@")
+    rc=$?
+    case "$rc" in
+        0) ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
+    for pid in $pids; do
+        if ! state=$(ps -o stat= -p "$pid"); then
+            # pgrep 与 ps 之间退出的进程是正常的；/proc 还在（例如无权发信号）
+            # 就只能算"无法确认"。
+            [ -d "/proc/$pid" ] && return 2
+            continue
+        fi
+        state=$(printf '%s' "$state" | tr -d ' ')
+        case "$state" in
+            "" | Z*) ;;
+            *) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# 脚本会杀这些目标，就逐个确认；只验 inference_node 会让残留的 joy_node /
+# launch 父进程被当成"已停止"。
+process_state() {
+    local rc
+    any_target_alive -x inference_node; rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    [ "$rc" -eq 2 ] && return 2
+    any_target_alive -x joy_node; rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    [ "$rc" -eq 2 ] && return 2
+    any_target_alive -f '[r]ealtime_run\.py'; rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    [ "$rc" -eq 2 ] && return 2
+    any_target_alive -f '[r]os2 launch .*inference'; rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    [ "$rc" -eq 2 ] && return 2
+    return 1
+}
+
+for _ in {1..10}; do
+    process_state
+    [ $? -eq 1 ] && { echo "软件快速停止完成。"; exit 0; }
+    sleep 0.2
+done
+
+process_state
+case $? in
+    0) echo "错误：仍有推理相关进程在运行（可能属于其他用户），请手动检查" >&2 ;;
+    2) echo "错误：无法确认推理相关进程是否退出（pgrep/ps 失败）" >&2 ;;
+    *) echo "软件快速停止完成。"; exit 0 ;;
+esac
+exit 1

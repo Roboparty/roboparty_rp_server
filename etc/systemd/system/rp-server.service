@@ -6,8 +6,15 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=root
-Group=root
+# Run as the same user as rp-joy-bridge and the inference nodes: FastDDS
+# discovers local participants over per-uid shared memory, and this service
+# launches start_robot.sh itself. Only CAN read probing still needs a
+# capability (CAP_NET_RAW); nothing here needs root.
+User=robo
+Group=robo
+AmbientCapabilities=CAP_NET_RAW
+# Service-owned mutable data (logs, segments, upload spool).
+StateDirectory=roboparty-rp-server
 # rp_server links libuv, which uses io_uring when available. Its SQPOLL
 # thread carries PF_NO_SETAFFINITY, and the kernel rejects enabling the
 # cgroup v2 cpuset controller while such a task exists. Disable io_uring so
@@ -20,16 +27,19 @@ EnvironmentFile=-/etc/default/rp-server
 EnvironmentFile=-/etc/rp-server/rp-server.env
 # Do not block startup on the robot YAML: rp_server still serves diagnostics
 # and degrades motion features when the file is missing.
-ExecStart=/bin/bash -lc 'ROBOOS_PREFIX=$${ROBOOS_PREFIX:-/opt/roboparty}; cd $$ROBOOS_PREFIX/share/roboparty-rp-server; if [ -n "$$PYTHONPATH" ]; then export PYTHONPATH=$$ROBOOS_PREFIX/lib/python3/vendor-packages:$$ROBOOS_PREFIX/lib/python3/dist-packages:$$PYTHONPATH; else export PYTHONPATH=$$ROBOOS_PREFIX/lib/python3/vendor-packages:$$ROBOOS_PREFIX/lib/python3/dist-packages; fi; if [ -z "$$RP_ROBOT_CONFIG" ]; then RP_ROBOT_CONFIG=$$ROBOOS_PREFIX/share/roboparty_inference/robots/rpo/robot.yaml; fi; if [ -z "$$RP_HOST" ]; then RP_HOST=0.0.0.0; fi; if [ -z "$$RP_PORT" ]; then RP_PORT=9000; fi; if [ -z "$$RP_LOG_LEVEL" ]; then RP_LOG_LEVEL=info; fi; exec /usr/bin/python3 -m rp_server --config "$$RP_ROBOT_CONFIG" --host "$$RP_HOST" --port "$$RP_PORT" --log-level "$$RP_LOG_LEVEL"'
+ExecStart=/bin/bash -lc 'ROBOOS_PREFIX=$${ROBOOS_PREFIX:-/opt/roboparty}; cd $$ROBOOS_PREFIX/share/roboparty-rp-server; if [ -n "$$PYTHONPATH" ]; then export PYTHONPATH=$$ROBOOS_PREFIX/lib/python3/vendor-packages:$$ROBOOS_PREFIX/lib/python3/dist-packages:$$PYTHONPATH; else export PYTHONPATH=$$ROBOOS_PREFIX/lib/python3/vendor-packages:$$ROBOOS_PREFIX/lib/python3/dist-packages; fi; if [ -z "$$RP_ROBOT_CONFIG" ]; then RP_ROBOT_CONFIG=$$ROBOOS_PREFIX/share/roboparty_inference/robots/rpo/robot.yaml; fi; if [ -z "$$RP_HOST" ]; then RP_HOST=0.0.0.0; fi; if [ -z "$$RP_PORT" ]; then RP_PORT=9000; fi; if [ -z "$$RP_LOG_LEVEL" ]; then RP_LOG_LEVEL=info; fi; if [ -z "$$RP_LOG_DIR" ]; then RP_LOG_DIR=$${STATE_DIRECTORY:-/var/lib/roboparty-rp-server}/logs; fi; exec /usr/bin/python3 -m rp_server --config "$$RP_ROBOT_CONFIG" --host "$$RP_HOST" --port "$$RP_PORT" --log-level "$$RP_LOG_LEVEL" --log-dir "$$RP_LOG_DIR"'
 # Uvicorn can exit with status 0 after a lifespan startup error.
 Restart=always
 RestartSec=5
-# uinput / CAN need privileges on board
 TimeoutStartSec=30
 TimeoutStopSec=15
 KillMode=mixed
 UMask=0027
 LimitNOFILE=65536
+# motors_py runs the CAN RX/TX threads at SCHED_FIFO 48 and needs locked
+# memory; the inference/control threads (35-46) fit under the same ceiling.
+LimitRTPRIO=48
+LimitMEMLOCK=infinity
 
 [Install]
 WantedBy=multi-user.target

@@ -8,6 +8,11 @@ StartLimitIntervalSec=0
 Type=simple
 User=root
 Group=root
+# rp_server links libuv, which uses io_uring when available. Its SQPOLL
+# thread carries PF_NO_SETAFFINITY, and the kernel rejects enabling the
+# cgroup v2 cpuset controller while such a task exists. Disable io_uring so
+# realtime_run.py can create its isolated CPU partitions.
+Environment=UV_USE_IO_URING=0
 Environment=PYTHONNOUSERSITE=1
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=-/etc/roboos/env

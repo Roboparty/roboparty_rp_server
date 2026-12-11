@@ -1,3 +1,10 @@
+roboparty-rp-server (1.7.2-1) unstable; urgency=medium
+
+  * Disable libuv io_uring so the cgroup v2 cpuset controller can be
+    enabled; realtime_run.py creates isolated CPU partitions again.
+
+ -- RoboParty <ci@roboparty.local>  Fri, 11 Dec 2026 14:17:38 +0800
+
 roboparty-rp-server (1.7.1-1) unstable; urgency=medium
 
   * rp-joy-bridge: run as robo instead of root and use the same DDS

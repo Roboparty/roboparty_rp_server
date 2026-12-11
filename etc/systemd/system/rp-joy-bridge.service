@@ -9,15 +9,20 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=root
-Group=root
+# Run as the same user as the deploy/inference stack. FastDDS discovers local
+# participants over shared memory, which is per-uid: a root bridge never sees
+# the robo nodes (and they never see it). The bridge needs no privileges: it
+# reads an unprivileged UDP port and publishes to DDS.
+User=robo
+Group=robo
 Environment=PYTHONNOUSERSITE=1
 Environment=PYTHONUNBUFFERED=1
-# Use the same middleware as the inference stack.
+# Use the same middleware and DDS profile as the inference stack.
 Environment=RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+Environment=RMW_FASTRTPS_USE_QOS_FROM_XML=1
 EnvironmentFile=-/etc/roboos/env
 EnvironmentFile=-/etc/default/rp-server
-ExecStart=/bin/bash -lc 'ROBOOS_PREFIX=$${ROBOOS_PREFIX:-/opt/roboparty}; for s in /opt/ros/*/setup.bash; do [ -f "$$s" ] && . "$$s" && break; done; export PYTHONPATH=$$ROBOOS_PREFIX/lib/python3/dist-packages:$${PYTHONPATH:-}; exec /usr/bin/python3 -m rp_server.joy_bridge'
+ExecStart=/bin/bash -lc 'ROBOOS_PREFIX=$${ROBOOS_PREFIX:-/opt/roboparty}; for s in /opt/ros/*/setup.bash; do [ -f "$$s" ] && . "$$s" && break; done; export PYTHONPATH=$$ROBOOS_PREFIX/lib/python3/dist-packages:$${PYTHONPATH:-}; p=$$ROBOOS_PREFIX/share/rt_fastdds_profile.xml; if [ -f "$$p" ]; then export FASTRTPS_DEFAULT_PROFILES_FILE="$$p"; fi; exec /usr/bin/python3 -m rp_server.joy_bridge'
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=10

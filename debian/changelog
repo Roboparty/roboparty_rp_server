@@ -1,3 +1,13 @@
+roboparty-rp-server (1.7.1-1) unstable; urgency=medium
+
+  * rp-joy-bridge: run as robo instead of root and use the same DDS
+    middleware and profile as the deploy stack. FastDDS discovers local
+    participants over per-uid shared memory, so the root bridge and the robo
+    inference nodes could not see each other. The bridge needs no privileges:
+    it reads an unprivileged UDP port and only publishes to DDS.
+
+ -- wentywenty <2321901849@qq.com>  Fri, 11 Dec 2026 00:00:00 +0800
+
 roboparty-rp-server (1.7.0-1) unstable; urgency=medium
 
   * /ws now also authenticates in-band over JSON text frames, so the Android

@@ -14,19 +14,19 @@ def setup_logging(
     log_dir: str = "logs",
     log_file: str = "rp_server.log",
     packet_log_file: str = "packets.log",
-    max_bytes: int = 10 * 1024 * 1024,  # 10MB
-    backup_count: int = 5,
+    backup_count: int = 7,
     console: bool = True,
 ) -> None:
     """配置日志系统
+
+    日志按天轮转，文件名带日期（``rp_server.log.2026-12-13``）。
 
     Args:
         log_level: 日志级别 (DEBUG/INFO/WARNING/ERROR/CRITICAL)
         log_dir: 日志文件目录
         log_file: 主日志文件名
         packet_log_file: 数据包日志文件名
-        max_bytes: 单个日志文件最大大小 (字节)
-        backup_count: 保留的备份文件数量
+        backup_count: 保留多少天的备份
         console: 是否输出到控制台
     """
     # 创建日志目录
@@ -52,10 +52,10 @@ def setup_logging(
     # 清除已有的处理器 (避免重复添加)
     root_logger.handlers.clear()
 
-    # 主文件处理器 (轮转日志)
-    file_handler = logging.handlers.RotatingFileHandler(
+    # 主文件处理器 (按天轮转，文件名带日期)
+    file_handler = logging.handlers.TimedRotatingFileHandler(
         log_path / log_file,
-        maxBytes=max_bytes,
+        when="midnight",
         backupCount=backup_count,
         encoding="utf-8",
     )
@@ -73,10 +73,10 @@ def setup_logging(
     packet_logger.setLevel(logging.DEBUG)
     packet_logger.propagate = False  # 不传播到父日志器
 
-    # 数据包文件处理器
-    packet_handler = logging.handlers.RotatingFileHandler(
+    # 数据包文件处理器 (按天轮转)
+    packet_handler = logging.handlers.TimedRotatingFileHandler(
         log_path / packet_log_file,
-        maxBytes=max_bytes,
+        when="midnight",
         backupCount=backup_count,
         encoding="utf-8",
     )

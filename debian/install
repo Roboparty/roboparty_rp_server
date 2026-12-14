@@ -1,4 +1,5 @@
 etc/default/rp-server etc/default/
+etc/logrotate.d/roboparty-rp-server etc/logrotate.d/
 etc/systemd/system/rp-server.service etc/systemd/system/
 etc/systemd/system/rp-btwifi.service etc/systemd/system/
 etc/systemd/system/rp-joy-bridge.service etc/systemd/system/

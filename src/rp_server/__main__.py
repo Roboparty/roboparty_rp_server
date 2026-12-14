@@ -113,8 +113,7 @@ def main():
         log_dir=log_dir,
         log_file=log_cfg.get("file", "rp_server.log"),
         packet_log_file=log_cfg.get("packet_file", "packets.log"),
-        max_bytes=log_cfg.get("max_size", 10 * 1024 * 1024),
-        backup_count=log_cfg.get("backup_count", 5),
+        backup_count=log_cfg.get("backup_count", 7),
         console=True,
     )
 

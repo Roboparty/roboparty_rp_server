@@ -40,6 +40,8 @@ board, `grpcio-tools` on the build host). The generated bindings under
 | GET | `/identity` | Public robot identity: `serial`, `model`, `machineId` (SN/model from TUI), plus the Ed25519 device key's `spkiSha256`/`devicePublicKey` (cached 60s) |
 | GET | `/api/status` | Full hardware snapshot |
 | GET | `/sysinfo` | CPU / memory / load |
+| POST | `/debug/notice` | Emit one notice into the live broadcast; **404 unless `RP_DEBUG_API=1`** |
+| POST | `/debug/policy/start` | Start inference by hand; **404 unless `RP_DEBUG_API=1`**, `409` while a software stop is latched |
 | WS | `/ws` | Protobuf binary control/telemetry plus a JSON control plane; Bearer at connect **or** in-band app-key challenge |
 | WS | `/ws-json` | App/diagnostic JSON control/telemetry; Bearer token or app-key challenge; v2 requires WSS |
 
@@ -111,10 +113,12 @@ board, `grpcio-tools` on the build host). The generated bindings under
 - Send `{"type":"heartbeat"}` to renew ownership TTL. Control/joystick/button
   frames must independently stay fresh once input starts. Heartbeats alone do
   not keep stale input active. Use `{"type":"lease.release"}` to release.
-- Timeout, disconnect and credential loss revoke ownership, zero the virtual
-  gamepad and stop only the policy process managed by this service. No motor
-  error clearing occurs. Clients must explicitly acquire again; reconnect alone
-  never resumes control. This is a software action, not proof of hardware stop.
+- Timeout, disconnect and credential loss revoke ownership and zero the virtual
+  gamepad; inference keeps running, because an idle pad must not kill it. No
+  motor error clearing occurs. Only an explicit software stop stops the policy
+  process managed by this service. Clients must explicitly acquire again;
+  reconnect alone never resumes control. This is a software action, not proof
+  of hardware stop.
 - JSON `stop {status:"request"}` and protobuf `StopRequest` require `control`,
   may stop another owner, and latch the software stop. While latched, new leases
   are rejected with `CONTROL_STOPPED`; clear it with `stop {status:"clear"}`
@@ -208,6 +212,21 @@ transport frames one `Envelope`:
 **Responses:** `conn`, `button_ack`, `sysinfo`, `policy_response`,
 `motor_errors`, `reset_response`, `lease_response`, `error`.
 
+**Status / notices:** `status` (`RobotStatus`: route, gamepad, inference) is a
+full snapshot sent on connect and on every change; `notice` is a one-shot event
+with a monotonic `seq` and a 32-entry history persisted under
+`$STATE_DIRECTORY` (replayed on connect, sticky ones only through `status`).
+Gamepad input routing is decided by rp_server and published to the bridge via
+`/dev/shm/roboparty-joy-route`: while a gamepad (or its wireless receiver) is
+plugged in it owns `/joy` and the pad is blocked; unplugging hands `/joy` back
+to the pad immediately.
+
+**Deployment:** the rp-server package owns the ROS stack end to end — the
+units start `rp-server` and `rp-joy-bridge`, and rp_server starts inference
+itself (`robot.auto_start_policy`). Nothing else publishes `/joy`: a second
+publisher such as `joy_node` from a legacy start script defeats the route
+arbitration and is unsupported.
+
 **Telemetry (auto-broadcast):** `imu` (50Hz), `battery` (50Hz),
 `motors` (1Hz), `motor_error_push` (10Hz).
 
@@ -282,6 +301,10 @@ systemctl restart rp-server
 | `RP_UDP_SECRET` | UDP auth shared secret (required in production) |
 | `RP_STOP_SCRIPT` | Software-stop script path |
 | `RP_MOCK` | Force mock mode (DO NOT set in production) |
+| `RP_DEBUG_API` | `1` enables the write-capable `/debug/*` endpoints; unset in production |
+| `RP_STATE_DIR` | Mutable state (notice history, autostart marker); defaults to `STATE_DIRECTORY` |
+| `RP_JOY_ROUTE_FLAG` | Route flag the bridge reads (default `/dev/shm/roboparty-joy-route`) |
+| `ROS_SETUP` / `ROS_DISTRO` | Which `/opt/ros/*/setup.bash` the readiness probe sources |
 
 ### Config Notes (`config/server.yaml`)
 
@@ -290,6 +313,17 @@ systemctl restart rp-server
 - `robot.launch_cmd`: inference launch command. The ROS package name is
   `roboparty_inference` (underscore, not the Debian package name); `{policy}`
   is replaced by the validated `PolicyCommand.name`.
+- `robot.auto_start_policy`: start inference once per boot (empty disables it);
+  `robot.auto_start_delay_s` waits for the ROS graph, `robot.ready_timeout_s`
+  bounds the readiness probe.
+- `route.poll_s` / `route.debounce_s`: gamepad polling and unplug debounce.
+  `route.flag_path` is the flag the bridge reads; `route.device` pins one
+  device path and is empty for auto-scan.
+- Logs: `rp_server.log` / `packets.log` rotate daily
+  (`logging.backup_count` days); `policy.log` (the inference child's stdout) is
+  rotated by `/etc/logrotate.d/roboparty-rp-server`. That rule hard-codes the
+  default `StateDirectory` path, so a custom `RP_LOG_DIR` needs the rule
+  updated too.
 
 ### Self-Check
 
@@ -390,8 +424,7 @@ logging:
   dir: "logs"             # log file directory
   file: "rp_server.log"   # main log file
   packet_file: "packets.log"  # packet log file
-  max_size: 10485760      # max file size (bytes), 10MB
-  backup_count: 5         # number of backups kept
+  backup_count: 7         # keep N days of rotated logs
 ```
 
 **Priority**: command-line arguments > config file > defaults.
@@ -480,15 +513,14 @@ grep "WS_RECV" logs/packets.log
 
 ### Rotation
 
-Log files rotate automatically once they reach `max_size`:
+Log files rotate once a day and the date goes into the file name:
 
 ```text
 logs/
-├── rp_server.log        # current
-├── rp_server.log.1      # previous
-├── rp_server.log.2      # older
-├── ...
-└── rp_server.log.5      # oldest backup
+├── rp_server.log             # current
+├── rp_server.log.2026-12-13  # previous day, gzip'd after the next rotation
+├── packets.log
+└── policy.log                # the inference child's stdout, rotated by logrotate
 ```
 
 ### systemd deployment

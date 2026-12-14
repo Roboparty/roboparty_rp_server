@@ -1,3 +1,24 @@
+roboparty-rp-server (1.7.4-1) unstable; urgency=medium
+
+  * status/notice channel: RobotStatus (route, gamepad, inference) and Notice
+    events over /ws, with a monotonic seq and a 32-entry history persisted in
+    StateDirectory, so a reconnecting pad can catch up.
+  * Input routing: rp_server decides which source the bridge reads; a gamepad
+    (or its receiver) owns /joy while plugged in, takes the lease away from
+    the pad, and gives it back as soon as it is unplugged.
+  * rp-joy-bridge: publish evdev samples when the gamepad owns the route and
+    ignore UDP from the pad; one publisher, no joy_node.
+  * Inference: start once at boot (robot.auto_start_policy), report exits and
+    readiness loss, never restart automatically.
+  * postinst: enable rp-joy-bridge so a reimage still has a /joy publisher.
+  * Review fixes: gamepad detection falls back to evdev capability bits
+    (`is_gamepad` was unreachable), `route.stop()` hands /joy back to the app,
+    a lost readiness service is reported through `status.fields`, `/debug/*`
+    respects the software-stop latch, and logs rotate by date
+    (`rp_server.log`/`packets.log` in-process, `policy.log` via logrotate).
+
+ -- liyihc <liyihc@outlook.com>  Fri, 11 Dec 2026 18:00:00 +0800
+
 roboparty-rp-server (1.7.3-1) unstable; urgency=medium
 
   * rp-server: run as robo instead of root. FastDDS local discovery uses

@@ -1,0 +1,16 @@
+# policy.log 是推理子进程的 stdout，fd 握在子进程手里：只能 copytruncate，
+# 重命名 + 新建会让子进程继续写旧 inode。日期体现在备份文件名里
+# （policy.log-20261213）。rp_server.log / packets.log 由进程内的
+# TimedRotatingFileHandler 自己按天轮转，不在这里重复处理。
+/var/lib/roboparty-rp-server/logs/policy.log {
+    daily
+    rotate 7
+    dateext
+    dateformat -%Y%m%d
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su robo robo
+}

@@ -32,7 +32,8 @@ def test_exclusive_and_disconnect_never_clears_motor_errors():
         handler.joy.reset.assert_not_called()
         await lease.release("a", "disconnect")
         handler.joy.reset.assert_called_once()
-        handler.policy.stop.assert_awaited_once()
+        # Disconnecting only means "nobody is driving"; inference must survive.
+        handler.policy.stop.assert_not_awaited()
         with pytest.raises(ControlError, match="lease.acquire"):
             await lease.dispatch("reconnected-a", env)
     asyncio.run(run())
@@ -56,24 +57,16 @@ def test_heartbeat_does_not_refresh_input_and_expired_owner_must_reacquire():
     asyncio.run(run())
 
 
-def test_lease_without_input_expires_and_new_owner_waits_for_stop():
+def test_lease_timeout_releases_without_stopping_inference():
     async def run():
         lease, handler, clock, _ = setup()
-        entered, finish = asyncio.Event(), asyncio.Event()
-        async def stop():
-            entered.set()
-            await finish.wait()
-        handler.policy.stop.side_effect = stop
         await lease.acquire("a")
         clock[0] += 4
-        expiry = asyncio.create_task(lease.expire())
-        await entered.wait()
-        acquire = asyncio.create_task(lease.acquire("b"))
-        await asyncio.sleep(0)
-        assert not acquire.done()
-        finish.set()
-        await expiry
-        await acquire
+        await lease.expire()
+        assert lease.owner is None
+        handler.joy.reset.assert_called_once()
+        handler.policy.stop.assert_not_awaited()
+        await lease.acquire("b")
         assert lease.owner == "b"
     asyncio.run(run())
 
@@ -88,33 +81,21 @@ def test_stop_failure_latches_and_nonfinite_input_is_rejected():
         handler.handle.assert_not_awaited()
         handler.policy.stop.side_effect = RuntimeError("failed")
         with pytest.raises(ControlError, match="stop failed"):
-            await lease.release("a")
+            await lease.stop(latch=True)
         with pytest.raises(ControlError, match="blocked"):
             await lease.acquire("b")
     asyncio.run(run())
 
 
-def test_cancelled_watchdog_finishes_stop_before_new_acquisition():
+def test_expiry_does_not_block_the_next_owner():
     async def run():
         lease, handler, clock, _ = setup()
-        entered, finish = asyncio.Event(), asyncio.Event()
-        async def stop():
-            entered.set()
-            await finish.wait()
-        handler.policy.stop.side_effect = stop
         await lease.acquire("a")
         clock[0] += 4
-        expiry = asyncio.create_task(lease.expire())
-        await entered.wait()
-        expiry.cancel()
-        acquire = asyncio.create_task(lease.acquire("b"))
-        await asyncio.sleep(0)
-        assert not acquire.done()
-        finish.set()
-        with pytest.raises(asyncio.CancelledError):
-            await expiry
-        await acquire
+        await lease.expire()
+        await lease.acquire("b")
         assert lease.owner == "b"
+        handler.policy.stop.assert_not_awaited()
     asyncio.run(run())
 
 
@@ -132,12 +113,12 @@ def test_explicit_stop_latches_until_cleared():
     asyncio.run(run())
 
 
-def test_release_latches_when_policy_stop_is_not_confirmed():
+def test_stop_latches_when_policy_stop_is_not_confirmed():
     async def run():
         lease, handler, _, _ = setup()
         handler.policy.stop.return_value = False
         await lease.acquire("a")
         with pytest.raises(ControlError, match="stop failed"):
-            await lease.release("a")
+            await lease.stop(latch=True)
         assert lease.fault is True
     asyncio.run(run())

@@ -57,7 +57,8 @@ def _boot_id() -> str:
 class PublicLogPolicy:
     """Allow-list and redaction for public anonymous log submission."""
 
-    DEFAULT_EVENT_TYPES = ("startup", "lease", "inference", "policy", "command", "skill", "log")
+    DEFAULT_EVENT_TYPES = ("startup", "lease", "inference", "policy", "command", "skill", "log",
+                           "notice", "route")
     DEFAULT_FIELDS = ("logger", "module", "function", "line")
     IP = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
     PATH = re.compile(r"(?:/[A-Za-z0-9_.-]+){2,}")

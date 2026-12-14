@@ -23,6 +23,10 @@ fi
 
 systemctl daemon-reload || true
 systemctl enable rp-server.service || true
+# The bridge is the only publisher on /joy (app route and physical gamepad),
+# so it has to come back after a reimage, not only when someone starts it.
+systemctl enable rp-joy-bridge.service || true
+systemctl start rp-joy-bridge.service || true
 # On upgrade the old process keeps running as root; restart it so User=,
 # StateDirectory= and --log-dir take effect.
 if systemctl is-active --quiet rp-server.service; then

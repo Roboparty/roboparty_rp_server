@@ -16,13 +16,15 @@ class ControlError(RuntimeError):
 
 
 class ControlLease:
-    def __init__(self, handler, ttl_s=3.0, input_timeout_s=0.5, now=time.monotonic):
+    def __init__(self, handler, ttl_s=3.0, input_timeout_s=0.5, now=time.monotonic,
+                 blocked=None):
         if not all(math.isfinite(v) and v > 0 for v in (ttl_s, input_timeout_s)):
             raise ValueError("control timeouts must be positive finite seconds")
         self.handler = handler
         self.ttl_s = ttl_s
         self.input_timeout_s = input_timeout_s
         self.now = now
+        self.blocked = blocked
         self.owner = None
         self.deadline = 0.0
         self.last_input = None
@@ -68,13 +70,35 @@ class ControlLease:
             logger.error("software stop failed; control blocked: %s", errors, extra={"event_type": "lease"})
             raise ControlError("STOP_FAILED", "software stop failed; operator recovery required")
 
+    async def _drop_owner(self, reason):
+        """Drop ownership and neutralise input, but keep inference running."""
+        if self.owner is None:
+            return None
+        owner, self.owner = self.owner, None
+        self.last_input = None
+        try:
+            self.handler.joy.reset()
+        except Exception as exc:
+            logger.warning("joy reset on release failed: %s", exc)
+        logger.info("control released: reason=%s", reason, extra={"event_type": "lease"})
+        return owner
+
+    async def _release_only(self, reason):
+        """A timeout or disconnect only means "nobody is driving".
+
+        Stopping the policy there would let an idle pad kill inference and
+        leave the operator with a manual restart for no reason; only an
+        explicit software stop stops it.
+        """
+        await self._drop_owner(reason)
+
     async def _expire(self):
         if self.owner is not None and (
             self.now() >= self.deadline or
             (self.last_input is not None and
              self.now() - self.last_input >= self.input_timeout_s)
         ):
-            await self._stop("timeout")
+            await self._release_only("timeout")
 
     async def expire(self):
         async with self._lock:
@@ -89,6 +113,9 @@ class ControlLease:
                 raise ControlError("STOP_FAILED", "control blocked after stop failure")
             if self.stopped:
                 raise ControlError("CONTROL_STOPPED", "software stop latched; send stop clear first")
+            if self.blocked is not None and self.blocked():
+                raise ControlError("CONTROL_BUSY",
+                                   "physical gamepad is connected; unplug it first")
             if self.owner not in (None, session):
                 raise ControlError("CONTROL_BUSY", "another session owns control")
             if self.owner is None:
@@ -108,8 +135,13 @@ class ControlLease:
     async def release(self, session, reason="release"):
         async with self._lock:
             if self.owner == session:
-                await self._stop(reason)
+                await self._release_only(reason)
             return self.status("released")
+
+    async def revoke(self, reason="gamepad"):
+        """Take ownership back without stopping inference (gamepad takeover)."""
+        async with self._lock:
+            return await self._drop_owner(reason)
 
     async def stop(self, latch=False):
         async with self._lock:

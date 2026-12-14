@@ -37,7 +37,7 @@ robot:
   # missing or the probe fails, startup fails closed instead of reporting
   # process-only success.
   ready_service: "start_inference"
-  ready_timeout_s: 15
+  ready_timeout_s: 45
   # System-wide coordination lock: inference, start/deploy, TUI maintenance and
   # flashing all use the same path. Keep it on tmpfs so root and robo can open
   # the same inode without creating /run/lock entries at package time.
@@ -47,6 +47,18 @@ robot:
   # Never enable on a robot that may be operated concurrently. Can also be
   # enabled with RP_DEVELOPER_MODE=1.
   developer_mode: false
+  # 开机起一次推理（不是崩溃重启）：留空表示不自动启动。
+  # 推理进程退出后只推事件，必须由人确认后再启动。
+  auto_start_policy: "default"
+  auto_start_delay_s: 5.0
+
+# 输入路由：/joy 只有一个发布者（rp-joy-bridge），由这里决定它读谁。
+# 手柄（或它的手柄接收器）插着就接管，拔掉立即交回；分不清有线手柄和手柄接收器。
+route:
+  poll_s: 0.25
+  debounce_s: 0.8
+  flag_path: "/dev/shm/roboparty-joy-route"   # 桥读这个文件，缺省按 app 处理
+  device: ""                                  # 留空自动扫描 /dev/input/event*
 
 # 日志配置
 logging:
@@ -54,8 +66,7 @@ logging:
   dir: "logs"             # 日志文件目录
   file: "rp_server.log"   # 主日志文件名
   packet_file: "packets.log"  # 数据包日志文件名
-  max_size: 10485760      # 单个日志文件最大大小 (字节), 10MB
-  backup_count: 5         # 保留的备份文件数量
+  backup_count: 7         # 按天轮转，保留多少天
 
 # 本机结构化日志服务（hex/roboparty_log_server）；持久 spool，best-effort，不阻塞控制。
 # 可设 enabled: false 或 RP_LOG_SERVER_URL 覆盖/关闭。

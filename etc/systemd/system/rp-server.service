@@ -12,6 +12,7 @@ Type=simple
 # capability (CAP_NET_RAW); nothing here needs root.
 User=robo
 Group=robo
+SupplementaryGroups=input
 AmbientCapabilities=CAP_NET_RAW
 # Service-owned mutable data (logs, segments, upload spool).
 StateDirectory=roboparty-rp-server

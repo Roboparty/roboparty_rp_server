@@ -15,6 +15,7 @@ Type=simple
 # reads an unprivileged UDP port and publishes to DDS.
 User=robo
 Group=robo
+SupplementaryGroups=input
 Environment=PYTHONNOUSERSITE=1
 Environment=PYTHONUNBUFFERED=1
 # Use the same middleware and DDS profile as the inference stack.

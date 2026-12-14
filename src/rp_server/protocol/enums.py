@@ -11,7 +11,7 @@ both sides.
 
 from __future__ import annotations
 
-from roboparty.v1 import commands_pb2
+from roboparty.v1 import commands_pb2, status_pb2
 
 _Axis = commands_pb2.Axis
 _Button = commands_pb2.Button
@@ -34,6 +34,23 @@ _BUTTON_BY_NAME = {
 }
 for _i in range(16):
     _BUTTON_BY_NAME[f"btn_{_i}"] = _Button.BUTTON_NUM_0 + _i
+
+
+# Route / inference state names used by rp_server and the bridge.
+ROUTE_STATE_BY_NAME = {
+    "app": status_pb2.ROUTE_STATE_APP,
+    "gamepad": status_pb2.ROUTE_STATE_GAMEPAD,
+    "idle": status_pb2.ROUTE_STATE_IDLE,
+}
+
+INFERENCE_STATE_BY_NAME = {
+    "STOPPED": status_pb2.InferenceStatus.STATE_STOPPED,
+    "STARTING": status_pb2.InferenceStatus.STATE_STARTING,
+    "RUNNING": status_pb2.InferenceStatus.STATE_RUNNING,
+    "STOPPING": status_pb2.InferenceStatus.STATE_STOPPING,
+    "FAIL": status_pb2.InferenceStatus.STATE_FAILED,
+    "EXITED": status_pb2.InferenceStatus.STATE_EXITED,
+}
 
 
 def axis_name(value: int) -> str:

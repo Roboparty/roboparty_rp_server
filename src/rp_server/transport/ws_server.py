@@ -48,6 +48,7 @@ def create_app(config: dict) -> FastAPI:
     sessions = ControlSessions(handler=rt.handler, lease=rt.lease, access=rt.access)
 
     def hardware_ready() -> bool:
+        rt.hardware_status["imu"] = rt.imu.ready
         return not _missing_hardware(rt.hardware_status, rt.required_hardware)
 
     @app.middleware("http")

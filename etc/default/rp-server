@@ -21,5 +21,6 @@ RP_LOG_LEVEL=info
 # Set to 0 to disable publishing. The UDP port must match joy_bridge.py.
 # RP_VIRTUAL_JOY=1
 # RP_JOY_UDP_PORT=9123
+# RP_IMU_UDP_PORT=9124
 # Joystick source for start_robot.sh: physical (joy_node) or app (joy_bridge.py).
 # JOY_SOURCE=physical

@@ -222,12 +222,12 @@ plugged in it owns `/joy` and the pad is blocked; unplugging hands `/joy` back
 to the pad immediately.
 
 **Deployment:** the rp-server package owns the ROS stack end to end — the
-units start `rp-server` and `rp-joy-bridge`, and rp_server starts inference
+units start `rp-server`, `rp-joy-bridge` and `rp-ros-bridge`, and rp_server starts inference
 itself (`robot.auto_start_policy`). Nothing else publishes `/joy`: a second
 publisher such as `joy_node` from a legacy start script defeats the route
 arbitration and is unsupported.
 
-**Telemetry (auto-broadcast):** `imu` (50Hz), `battery` (50Hz),
+**WebSocket telemetry (auto-broadcast):** `imu` (10Hz), `battery` (1Hz),
 `motors` (1Hz), `motor_error_push` (10Hz).
 
 ### Python protocol wheel (`roboparty-proto`)
@@ -309,7 +309,16 @@ systemctl restart rp-server
 ### Config Notes (`config/server.yaml`)
 
 - `server.mock`: must be `false` in production
-- `hardware.required`: default `["motors", "imu"]`
+- `hardware.required`: default `["motors", "imu"]` for direct hardware. In the
+  default `telemetry.imu_source: ros` mode only motors are required. The
+  `rp-ros-bridge.service` subscribes to `/imu` (best effort, depth 1) and
+  forwards orientation and angular velocity to `127.0.0.1:9124`. No serial
+  access or polling: `hardware.imu` reflects recent packets and expires after
+  1 s of silence, including while inference is paused. This measures stream
+  availability, not sensor freshness. Only select `hardware` on systems where
+  rp_server has exclusive IMU access. `imu_ws_hz` and `battery_ws_hz` limit
+  WebSocket output after recording; sampling and recording remain independent
+  of these limits.
 - `robot.launch_cmd`: inference launch command. The ROS package name is
   `roboparty_inference` (underscore, not the Debian package name); `{policy}`
   is replaced by the validated `PolicyCommand.name`.

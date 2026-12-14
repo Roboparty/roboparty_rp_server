@@ -164,6 +164,10 @@ class MockMotorsDriver:
 class MockImuDriver:
     """Deterministic synthetic IMU."""
 
+    def read_pending(self):
+        if sample := self.read():
+            yield sample
+
     def __init__(self) -> None:
         self._ready = False
         self._started = time.monotonic()

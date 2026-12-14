@@ -37,17 +37,24 @@ class ImuSource:
         env = Envelope()
         env.header.timestamp_ms = now_ms()
         sample = env.imu
-        q, av, la = data["quat"], data["ang_vel"], data["lin_acc"]
+        if "device_id" in data:
+            sample.header.device_id = data["device_id"]
+        q, av = data["quat"], data["ang_vel"]
         sample.w, sample.x, sample.y, sample.z = q[0], q[1], q[2], q[3]
         sample.gx, sample.gy, sample.gz = av[0], av[1], av[2]
-        sample.ax, sample.ay, sample.az = la[0], la[1], la[2]
-        sample.temperature = data["temp"]
+        if "lin_acc" in data:
+            sample.ax, sample.ay, sample.az = data["lin_acc"]
+        if "temp" in data:
+            sample.temperature = data["temp"]
         return env
 
     async def run(self, broadcast):
         while True:
-            data = self._mock_data() if self._mock else self._imu.read()
-            if data:
+            # Drain queued bridge packets: polling one per tick lags behind a 50 Hz publisher.
+            samples = [self._mock_data()] if self._mock else self._imu.read_pending()
+            for data in samples:
                 self.last_message = self._message(data)
                 await broadcast(self.last_message)
+            if not self._mock and not self._imu.ready:
+                self.last_message = None
             await asyncio.sleep(self.interval)

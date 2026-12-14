@@ -25,6 +25,7 @@ from ..auth.pairing import PairingManager
 from ..auth.tls import cert_spki_sha256
 from ..drivers.bms import BMSDriver
 from ..drivers.imu import IMUDriver
+from ..drivers.imu_udp import UdpImuDriver
 from ..drivers.joy import DisabledJoyDriver
 from ..drivers.joy_udp import UdpJoyDriver
 from ..drivers.miio import MiioBackend, MockMiioBackend
@@ -134,6 +135,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
     status = StatusService(notices=notices)
 
     # --- drivers ---
+    imu_source = config.get("telemetry", {}).get("imu_source", "ros")
     if mock:
         motors = MockMotorsDriver()
         imu = MockImuDriver()
@@ -142,7 +144,9 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         joy = MockJoyDriver()
     else:
         motors = MotorDriver()
-        imu = IMUDriver()
+        if imu_source not in ("ros", "hardware"):
+            raise ValueError("telemetry.imu_source must be ros or hardware")
+        imu = IMUDriver() if imu_source == "hardware" else UdpImuDriver()
         bms = BMSDriver()
         miio = MiioBackend(config)
         joy = UdpJoyDriver() if virtual_joy else DisabledJoyDriver()
@@ -198,6 +202,8 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         )
     hardware_cfg = config.get("hardware", {})
     required_hardware = tuple(hardware_cfg.get("required", ("motors", "imu")))
+    if not mock and imu_source == "ros":
+        required_hardware = tuple(name for name in required_hardware if name != "imu")
     hardware_status = {
         "motors": mock,
         "imu": mock,

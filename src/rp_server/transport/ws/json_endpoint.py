@@ -64,7 +64,7 @@ def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions):
 
         async def sender():
             while True:
-                env = await queue.get()
+                env = await telemetry.next_for_client(queue)
                 payload = telemetry_json(env)
                 if payload:
                     try:

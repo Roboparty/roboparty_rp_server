@@ -52,6 +52,10 @@ class IMUDriver:
     def ready(self) -> bool:
         return self._imu is not None
 
+    def read_pending(self):
+        if sample := self.read():
+            yield sample
+
     def read(self) -> Optional[dict]:
         if not self._imu:
             return None

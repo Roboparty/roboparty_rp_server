@@ -13,6 +13,7 @@ Each source lives in its own module:
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Optional
 
 from ..protocol.codec import Envelope
@@ -29,6 +30,11 @@ class TelemetryMonitor:
         tcfg = config.get("telemetry", {})
         self.clients: set[asyncio.Queue] = set()
         self.recorder = recorder
+        self._ws_intervals = {
+            "imu": 1 / max(1, tcfg.get("imu_ws_hz", 10)),
+            "battery": 1 / max(1, tcfg.get("battery_ws_hz", 1)),
+        }
+        self._next_send = {}
         self._imu_source = ImuSource(imu, mock, tcfg.get("imu_hz", 50))
         self._battery_source = BatterySource(bms, mock, tcfg.get("battery_hz", 50))
         self._motor_source = MotorStateSource(
@@ -59,9 +65,27 @@ class TelemetryMonitor:
     def remove_client(self, q: asyncio.Queue):
         self.clients.discard(q)
 
+    async def next_for_client(self, queue: asyncio.Queue) -> Envelope:
+        while True:
+            msg = await queue.get()
+            if msg.WhichOneof("body") != "imu":
+                return msg
+            # A slow socket may still have queued frames from before a pause.
+            if self.last_imu is not None and 0 <= time.time_ns() // 1_000_000 - msg.header.timestamp_ms < 1000:
+                return msg
+
     async def broadcast(self, msg: Envelope):
         if self.recorder is not None:
             self.recorder.record(msg)
+        body = msg.WhichOneof("body")
+        if body in self._ws_intervals:
+            now = time.monotonic()
+            due = self._next_send.get(body, now)
+            if now < due:
+                return
+            period = self._ws_intervals[body]
+            # Keep the target cadence despite small polling delays; reset after silence.
+            self._next_send[body] = due + period if now - due < period else now + period
         dead = []
         for q in self.clients:
             try:

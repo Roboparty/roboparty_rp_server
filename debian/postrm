@@ -3,8 +3,8 @@ set -e
 
 case "${1:-}" in
     remove|purge)
-        systemctl stop rp-server.service rp-btwifi.service || true
-        systemctl disable rp-server.service rp-btwifi.service || true
+        systemctl stop rp-server.service rp-btwifi.service rp-ros-bridge.service || true
+        systemctl disable rp-server.service rp-btwifi.service rp-ros-bridge.service || true
         systemctl daemon-reload || true
         ;;
     upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)

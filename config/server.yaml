@@ -95,7 +95,7 @@ log_server:
 hardware:
   # Normal service stays available in degraded mode when devices are unplugged.
   # Use --require-hardware during hardware acceptance testing.
-  required: ["motors", "imu"]
+  required: ["motors", "imu"]  # imu is optional when imu_source is ros
   fail_startup_if_unavailable: false
 
 serial:
@@ -129,8 +129,11 @@ udp:
   session_timeout: 10  # 会话超时（秒）
 
 telemetry:
+  imu_source: ros   # rp-ros-bridge; only use hardware for an exclusive device
   imu_hz: 50
   battery_hz: 50
+  imu_ws_hz: 10
+  battery_ws_hz: 1
   motor_hz: 1      # motor states broadcast; sampled together with errors
   error_hz: 10     # motor_error_push broadcast
 

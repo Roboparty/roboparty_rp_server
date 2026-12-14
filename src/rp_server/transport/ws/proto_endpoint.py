@@ -105,7 +105,7 @@ def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions,
 
         async def sender():
             while True:
-                env = await q.get()
+                env = await telemetry.next_for_client(q)
                 # A body-less envelope carries only a header; /ws-json already
                 # drops these, so keep both endpoints consistent.
                 if env.WhichOneof("body") is None:

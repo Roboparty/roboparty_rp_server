@@ -15,7 +15,7 @@ them. They are intentionally narrow — only what the upper layers actually use.
 
 from __future__ import annotations
 
-from typing import Optional, Protocol, runtime_checkable
+from typing import Iterable, Optional, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -62,11 +62,14 @@ class MotorsDriver(RobotDriver, Protocol):
 
 @runtime_checkable
 class ImuDriverLike(RobotDriver, Protocol):
+    def read_pending(self) -> Iterable[dict]:
+        ...
+
     def init(self, config: dict) -> bool:
         ...
 
     def read(self) -> Optional[dict]:
-        """{quat, ang_vel, lin_acc, temp} or None."""
+        """{quat, ang_vel} plus optional lin_acc and temp, or None."""
         ...
 
 

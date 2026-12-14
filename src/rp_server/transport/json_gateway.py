@@ -11,6 +11,8 @@ WebSocket endpoint; nothing here invents crypto.
 
 from __future__ import annotations
 
+from ..ros_bridge import IMU_SENDER
+
 import time
 from typing import Optional
 
@@ -128,11 +130,12 @@ def telemetry_json(env: Envelope) -> Optional[dict]:
                 "soc": bat.soc, "temp": bat.temp}
     if body == "imu":
         imu = env.imu
-        return {"type": "imu", "timestamp": stamp,
-                "quat": [imu.w, imu.x, imu.y, imu.z],
-                "ang_vel": [imu.gx, imu.gy, imu.gz],
-                "lin_acc": [imu.ax, imu.ay, imu.az],
-                "temp": imu.temperature}
+        sample = {"type": "imu", "timestamp": stamp,
+                  "quat": [imu.w, imu.x, imu.y, imu.z],
+                  "ang_vel": [imu.gx, imu.gy, imu.gz]}
+        if imu.header.device_id != IMU_SENDER:
+            sample.update(lin_acc=[imu.ax, imu.ay, imu.az], temp=imu.temperature)
+        return sample
     if body == "status":
         st = env.status
         return {"type": "status", "timestamp": stamp, "seq": st.seq,

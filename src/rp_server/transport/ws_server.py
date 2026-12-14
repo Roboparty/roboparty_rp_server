@@ -6,13 +6,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .. import __version__
 from ..auth.app_auth import AuthError
+from .autostart import claim_boot
 from .bootstrap import build_runtime
 from .http import pairing as pairing_routes
 from .http import status as status_routes
@@ -38,6 +42,9 @@ def create_app(config: dict) -> FastAPI:
     app.state.segment_recorder = rt.segment_recorder
     app.state.rp = rt.rp
     app.state.tui = rt.tui
+    app.state.notices = rt.notices
+    app.state.status = rt.status
+    app.state.route = rt.route
     sessions = ControlSessions(handler=rt.handler, lease=rt.lease, access=rt.access)
 
     def hardware_ready() -> bool:
@@ -83,6 +90,31 @@ def create_app(config: dict) -> FastAPI:
         else:
             logger.info("required hardware ready: %s", ", ".join(rt.required_hardware))
         await rt.telemetry.start()
+        await rt.route.start()
+        auto_policy = str(config.get("robot", {}).get("auto_start_policy", "") or "").strip()
+        # Once per boot only: a service restart (Restart=always) or a crash
+        # loop must never re-initialise motors behind the operator's back.
+        # /run is root-owned, and the unit runs as robo, so key off boot_id in
+        # the service's own state directory instead.
+        marker = rt.state_dir / ".autostart-boot"
+        fallback = Path("/dev/shm/roboparty-rp-server.autostart")
+        boot_id = ""
+        try:
+            boot_id = open("/proc/sys/kernel/random/boot_id", encoding="ascii").read().strip()
+        except OSError:
+            pass
+        if auto_policy and claim_boot((marker, fallback), boot_id):
+            async def _autostart():
+                # Give the ROS graph a moment to settle after boot, then start
+                # exactly once: a crash is reported and never auto-restarted.
+                await asyncio.sleep(float(config.get("robot", {}).get(
+                    "auto_start_delay_s", 5.0)))
+                if rt.policy.running:
+                    # Someone started it by hand during the delay; never
+                    # replace a live instance.
+                    return
+                await rt.policy.start(auto_policy, auto=True)
+            app.state.auto_start_task = asyncio.create_task(_autostart())
         if rt.serial_srv:
             await rt.serial_srv.start()
         if rt.bt_srv:
@@ -96,7 +128,16 @@ def create_app(config: dict) -> FastAPI:
 
     @app.on_event("shutdown")
     async def on_shutdown():
-        await rt.lease.stop()
+        task = getattr(app.state, "auto_start_task", None)
+        if task is not None:
+            task.cancel()
+        await rt.route.stop()
+        try:
+            await rt.lease.stop()
+        except Exception as exc:
+            # A policy that already died makes the stop unconfirmed; that must
+            # not turn a normal shutdown into a traceback.
+            logger.warning("control stop during shutdown: %s", exc)
         if rt.bt_srv:
             await rt.bt_srv.stop()
         if rt.udp_srv:
@@ -121,7 +162,8 @@ def create_app(config: dict) -> FastAPI:
                            hardware_ready=hardware_ready,
                            miio=rt.miio, mock=rt.mock, developer_mode=rt.developer_mode,
                            policy=rt.policy, joy=rt.joy, telemetry=rt.telemetry,
-                           motor_errors=rt.board_info.motor_errors)
+                           motor_errors=rt.board_info.motor_errors,
+                           notices=rt.notices, status=rt.status, lease=rt.lease)
     pairing_routes.register(app, pairing=rt.pairing,
                             board_identity=rt.board_info.identity,
                             tls_cfg=rt.tls_cfg, tls_spki=rt.tls_spki,
@@ -132,6 +174,7 @@ def create_app(config: dict) -> FastAPI:
                            sessions=sessions)
     proto_endpoint.register(app, access=rt.access, pairing=rt.pairing, jwt_key=rt.jwt_key,
                             jwt_ttl_s=rt.jwt_ttl_s, telemetry=rt.telemetry,
-                            sessions=sessions, hardware_ready=hardware_ready)
+                            sessions=sessions, hardware_ready=hardware_ready,
+                            notices=rt.notices, status=rt.status)
 
     return app

@@ -2,10 +2,18 @@
 # Copyright (C) 2026 mustaf-osman (https://github.com/mustaf-osman)
 # Copyright (C) 2026 wentywenty (https://github.com/wentywenty)
 
-"""Read-only status routes: /health, /sysinfo and /api/status."""
+"""Status routes plus opt-in debug actions.
+
+/health, /sysinfo and /api/status are read-only. /debug/* is write-capable but
+disabled unless RP_DEBUG_API=1; it still goes through the app-level admin
+bearer check.
+"""
 
 from __future__ import annotations
 
+import os
+
+from fastapi import Request
 from fastapi.responses import JSONResponse
 from google.protobuf.json_format import MessageToDict
 
@@ -13,7 +21,8 @@ from ... import __version__
 
 
 def register(app, *, hardware_status, required_hardware, hardware_ready,
-             miio, mock, developer_mode, policy, joy, telemetry, motor_errors):
+             miio, mock, developer_mode, policy, joy, telemetry, motor_errors,
+             notices=None, status=None, lease=None):
     @app.get("/health")
     async def health():
         ready = hardware_ready()
@@ -41,6 +50,43 @@ def register(app, *, hardware_status, required_hardware, hardware_ready,
             "load": load,
         }
 
+    @app.post("/debug/notice")
+    async def debug_notice(request: Request):
+        """Emit one notice into the live broadcast; field debugging only.
+
+        Disabled unless RP_DEBUG_API=1, so a normal install has no write path
+        over HTTP beyond pairing.
+        """
+        if os.environ.get("RP_DEBUG_API") != "1" or notices is None:
+            return JSONResponse({"error": "debug api disabled"}, status_code=404)
+        body = await request.json()
+        env = await notices.emit(
+            str(body.get("code", "DEBUG")),
+            severity=str(body.get("severity", "info")),
+            text=str(body.get("text", "")),
+            fields=body.get("fields") or {},
+            sticky=bool(body.get("sticky", False)),
+        )
+        return {"seq": env.notice.seq}
+
+    @app.post("/debug/policy/start")
+    async def debug_policy_start(request: Request):
+        """Start inference by hand; the pad's button uses the WS command."""
+        if os.environ.get("RP_DEBUG_API") != "1":
+            return JSONResponse({"error": "debug api disabled"}, status_code=404)
+        if lease is not None and lease.stopped:
+            # 和 ws 的 policy_command 同一条规则：急停闩锁着不许起推理。
+            return JSONResponse({"error": "software stop latched; clear it first"},
+                                status_code=409)
+        body = {}
+        try:
+            body = await request.json()
+        except ValueError:
+            pass
+        policy_name = str(body.get("policy", "default"))
+        ok = await policy.start(policy_name)
+        return {"ok": ok, "state": policy.state}
+
     @app.get("/api/status")
     async def api_status():
         return JSONResponse({
@@ -50,6 +96,16 @@ def register(app, *, hardware_status, required_hardware, hardware_ready,
             "developer_mode": developer_mode,
             "policy": policy.name,
             "policy_running": policy.running,
+            "seq": status.last_seq,
+            "route": status.route,
+            "gamepad": {
+                "present": status.gamepad_present,
+                "active": status.gamepad_active,
+            },
+            "inference": {
+                "state": status.inference_state,
+                "policy": status.inference_policy,
+            },
             "joy_device": joy.device_path,
             "motor_errors": await motor_errors(),
             "battery": MessageToDict(telemetry.last_battery.battery) if telemetry.last_battery else None,

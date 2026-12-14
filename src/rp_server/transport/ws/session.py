@@ -45,6 +45,16 @@ class ControlSessions:
         self._access.verify(token, scope)
         if body == "query":
             return await self._handler.handle(env)
+        if body == "policy_command" and env.policy_command.action == commands_pb2.PolicyCommand.ACTION_START:
+            # Starting inference is not motion input: a pad that lost the lease
+            # (idle, or a gamepad took over) must still be able to recover it.
+            # A latched software stop is different: it means the operator
+            # stopped the robot on purpose and must clear it first.
+            self._access.verify(token, "control")
+            if self._lease.stopped:
+                raise ControlError("CONTROL_STOPPED",
+                                   "software stop latched; send stop clear first")
+            return await self._handler.handle(env)
         if body == "policy_command" and env.policy_command.action == commands_pb2.PolicyCommand.ACTION_STOP:
             try:
                 await self._lease.stop()

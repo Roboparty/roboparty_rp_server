@@ -303,3 +303,28 @@ def test_ws_renews_in_band_and_refuses_early_renewal(app):
 
         ws.send_json({"type": "heartbeat"})
         assert recv(ws, "heartbeat")["type"] == "heartbeat"
+
+
+def test_ws_pushes_status_then_replays_notice_tail(app):
+    private, key_id = pair(app)
+    with TestClient(app) as client, connect(client) as ws:
+        authenticate(ws, private, key_id)
+        recv_body(ws, "conn")
+        status = recv_body(ws, "status")
+        assert status.status.route == 1  # ROUTE_STATE_APP
+        assert status.status.seq == 0
+
+    # A notice emitted while nobody is connected must reach the next client,
+    # otherwise a reconnecting pad cannot learn why inference died.
+    import asyncio
+    asyncio.run(app.state.notices.emit("INFERENCE_EXITED", severity="error",
+                                       text="推理已退出"))
+
+    with TestClient(app) as client, connect(client) as ws:
+        authenticate(ws, private, key_id)
+        recv_body(ws, "conn")
+        status = recv_body(ws, "status")
+        assert status.status.seq == 1
+        notice = recv_body(ws, "notice")
+        assert notice.notice.code == "INFERENCE_EXITED"
+        assert notice.notice.seq == 1

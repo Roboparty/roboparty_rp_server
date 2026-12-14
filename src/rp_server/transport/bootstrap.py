@@ -42,6 +42,9 @@ from ..monitors import TelemetryMonitor
 from ..monitors.segment import SegmentRecorder
 from ..protocol.control_lease import ControlLease
 from ..protocol.handler import CommandHandler
+from ..protocol.notices import NoticeLog
+from ..protocol.status import StatusService
+from ..route import RouteArbiter
 from ..state import AppState
 from .bt_server import BTServer
 from .can_joy_listener import CANJoyListener
@@ -86,6 +89,10 @@ class Runtime:
     bt_srv: Any
     udp_srv: Any
     can_joy_srv: Any
+    notices: Any
+    status: Any
+    route: Any
+    state_dir: Any
 
 
 def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
@@ -113,6 +120,19 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         logger.warning("virtual joystick disabled by config/env",
                        extra={"event_type": "startup"})
 
+    # Mutable state belongs to the service user, never to the /opt install tree.
+    log_dir_path = Path(config.get("logging", {}).get("dir", "logs"))
+    # RP_STATE_DIR 先于 systemd 的 STATE_DIRECTORY：unit 里恒有值，否则覆盖点形同虚设。
+    state_env = os.environ.get("RP_STATE_DIR") or os.environ.get("STATE_DIRECTORY")
+    if state_env:
+        state_dir = Path(state_env)
+    elif log_dir_path.is_absolute():
+        state_dir = log_dir_path.parent
+    else:
+        state_dir = Path.cwd()
+    notices = NoticeLog(path=state_dir / "events.json")
+    status = StatusService(notices=notices)
+
     # --- drivers ---
     if mock:
         motors = MockMotorsDriver()
@@ -128,7 +148,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         joy = UdpJoyDriver() if virtual_joy else DisabledJoyDriver()
     robot_cfg = config.get("robot", {})
     ready_service = str(robot_cfg.get("ready_service", "start_inference"))
-    ready_timeout_s = float(robot_cfg.get("ready_timeout_s", 15.0))
+    ready_timeout_s = float(robot_cfg.get("ready_timeout_s", 45.0))
     control_lock = robot_cfg.get("control_lock", "/dev/shm/roboparty-control.lock")
     dev_env = os.environ.get("RP_DEVELOPER_MODE")
     developer_mode = (
@@ -148,6 +168,19 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         buffer_s=seg_cfg.get("buffer_s", 10.0),
         enabled=seg_cfg.get("enabled", True),
     )
+    async def _policy_status() -> None:
+        current = policy
+        state = current.state
+        if state == "FAIL" and current.exited_unexpectedly:
+            state = "EXITED"
+        # RUNNING 只说明进程活着；就绪服务失联时靠这个字段让掌机别说"运行中"。
+        fields = {} if not current.probe_lost else {"inference_ready": "false"}
+        await status.set_inference(state, policy=current.name or "",
+                                   pid=current.pid,
+                                   started_at_ms=current.started_at_ms,
+                                   auto_started=current.auto_started,
+                                   fields=fields)
+
     if mock:
         policy = MockPolicyDriver()
     else:
@@ -160,6 +193,8 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
             lifecycle_cb=segment_recorder.on_lifecycle,
             developer_mode=developer_mode,
             instance_check=screen_instance_running,
+            notice_cb=notices.emit,
+            status_cb=_policy_status,
         )
     hardware_cfg = config.get("hardware", {})
     required_hardware = tuple(hardware_cfg.get("required", ("motors", "imu")))
@@ -229,12 +264,19 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
                              motor_errors=board_info.motor_errors)
     control_cfg = config.get("control", {})
     lease = ControlLease(handler, float(control_cfg.get("lease_ttl_s", 3.0)),
-                         float(control_cfg.get("input_timeout_s", 0.5)))
+                         float(control_cfg.get("input_timeout_s", 0.5)),
+                         blocked=lambda: status.gamepad_present)
+    # 急停闩锁由 lease 持有；挂到驱动上，三个启动入口就都走同一条检查。
+    policy.start_blocked = lambda: lease.stopped
 
     # --- monitors ---
     # Mock drivers already provide synthetic samples, so the monitor reads the
     # normal driver path instead of generating a second set of fake values.
     telemetry = TelemetryMonitor(imu, bms, motors, config, mock=False, recorder=segment_recorder)
+    notices.attach(telemetry.broadcast)
+    status.attach(telemetry.broadcast)
+    route = RouteArbiter(status=status, notice_log=notices, lease=lease,
+                         config=config.get("route", {}))
 
     rp = AppState(
         config=config,
@@ -323,4 +365,8 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         bt_srv=bt_srv,
         udp_srv=udp_srv,
         can_joy_srv=can_joy_srv,
+        notices=notices,
+        status=status,
+        route=route,
+        state_dir=state_dir,
     )

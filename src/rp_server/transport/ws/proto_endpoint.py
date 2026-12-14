@@ -49,7 +49,7 @@ async def send_text_error(ws, code: str, message: str) -> bool:
 
 
 def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions,
-             hardware_ready):
+             hardware_ready, notices=None, status=None):
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket):
         subprotocols = ws.scope.get("subprotocols") or []
@@ -123,6 +123,19 @@ def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions,
         try:
             await ws.send_bytes(CODEC.encode(
                 _conn_envelope(True, hardware_ready())))
+            # Truth first (full snapshot), then the events the client may have
+            # missed: a reconnecting pad must not depend on having been online.
+            if status is not None:
+                await ws.send_bytes(CODEC.encode(status.snapshot()))
+            if notices is not None:
+                # Sticky notices describe a condition that is either current
+                # (status carries it) or resolved; replaying them would revive
+                # a "unplug the gamepad" banner long after it was fixed.
+                for env in notices.tail(0):
+                    if env.notice.sticky:
+                        continue
+                    env.notice.replayed = True
+                    await ws.send_bytes(CODEC.encode(env))
             while True:
                 message = await ws.receive()
                 if message["type"] == "websocket.disconnect":

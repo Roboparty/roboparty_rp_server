@@ -133,6 +133,24 @@ def telemetry_json(env: Envelope) -> Optional[dict]:
                 "ang_vel": [imu.gx, imu.gy, imu.gz],
                 "lin_acc": [imu.ax, imu.ay, imu.az],
                 "temp": imu.temperature}
+    if body == "status":
+        st = env.status
+        return {"type": "status", "timestamp": stamp, "seq": st.seq,
+                "route": st.route, "gamepad": {
+                    "present": st.gamepad.present, "active": st.gamepad.active,
+                    "name": st.gamepad.name, "device": st.gamepad.device},
+                "inference": {
+                    "state": st.inference.state, "policy": st.inference.policy,
+                    "pid": st.inference.pid,
+                    "started_at_ms": st.inference.started_at_ms,
+                    "auto_started": st.inference.auto_started},
+                "fields": {f.key: f.value for f in st.fields}}
+    if body == "notice":
+        n = env.notice
+        return {"type": "notice", "timestamp": stamp, "seq": n.seq,
+                "code": n.code, "severity": n.severity, "text": n.text,
+                "at_ms": n.at_ms, "sticky": n.sticky, "replayed": n.replayed,
+                "fields": {f.key: f.value for f in n.fields}}
     if body == "motors":
         motors = list(env.motors.motors)
         return {

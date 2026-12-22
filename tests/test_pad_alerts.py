@@ -205,3 +205,30 @@ def test_status_fields_carry_readiness():
         await status.set_inference("RUNNING", policy="default", fields={})
         assert list(status.snapshot().status.fields) == []
     asyncio.run(run())
+
+
+def test_once_notice_survives_restart_and_is_delivered_once(tmp_path):
+    async def run():
+        path = tmp_path / "events.json"
+        log = NoticeLog(path=path)
+        env = await log.emit(codes.PAIRING_BLOCK_WARNING, severity="warning",
+                             text="pairing anomaly", once=True)
+        assert log.tail(0) == []
+        reloaded = NoticeLog(path=path)
+        claimed = await reloaded.claim_pending()
+        assert [item.notice.seq for item in claimed] == [env.notice.seq]
+        assert claimed[0].notice.code == codes.PAIRING_BLOCK_WARNING
+        assert claimed[0].notice.replayed is False
+        # While in flight another connection cannot claim it concurrently.
+        assert await reloaded.claim_pending() == []
+        await reloaded.nack_pending([env.notice.seq])
+        again = await reloaded.claim_pending()
+        assert len(again) == 1
+        await reloaded.ack_pending([env.notice.seq])
+        after = NoticeLog(path=path)
+        assert await after.claim_pending() == []
+        assert after.tail(0) == []
+        # Ordinary notices keep their normal replay behaviour.
+        await after.emit("NORMAL", text="ok")
+        assert [item.notice.code for item in after.tail(0)] == ["NORMAL"]
+    asyncio.run(run())

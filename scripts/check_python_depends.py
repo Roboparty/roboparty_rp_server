@@ -38,6 +38,7 @@ IMPORT_TO_DEB = {
     "bluetooth": "python3-bluez",
     "cryptography": "python3-cryptography",
     "jwt": "python3-jwt",
+    "roboparty_leds": "robopi-addon",
 }
 
 

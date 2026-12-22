@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from ..drivers.imu import IMUDriver
 from ..drivers.imu_udp import UdpImuDriver
 from ..drivers.joy import DisabledJoyDriver
 from ..drivers.joy_udp import UdpJoyDriver
+from ..drivers.leds import build_lamp_controller
 from ..drivers.miio import MiioBackend, MockMiioBackend
 from ..drivers.mock import (
     MockBmsDriver,
@@ -77,6 +79,7 @@ class Runtime:
     tui: Any
     board_info: BoardInfo
     pairing: Any
+    leds: Any
     jwt_key: Any
     access: Any
     jwt_ttl_s: int
@@ -226,11 +229,36 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         software_sn_path=software_sn_path,
         product_path=Path(identity_cfg.get("product_json") or "/etc/roboparty/product.json"),
     )
+    try:
+        pair_ttl = int(pairing_cfg.get("code_ttl_s", 120) or 120)
+    except (TypeError, ValueError):
+        logger.warning("Ignoring invalid pairing.code_ttl_s=%r", pairing_cfg.get("code_ttl_s"))
+        pair_ttl = 120
+    if pair_ttl <= 0:
+        pair_ttl = 120
+    pairing_extra = {}
+    for cfg_key, arg_key, default in (
+            ("max_failures", "max_failures", 6),
+            ("block_seconds", "block_seconds", 7200)):
+        raw = pairing_cfg.get(cfg_key, default)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            logger.warning("Ignoring invalid pairing.%s=%r", cfg_key, raw)
+            value = default
+        pairing_extra[arg_key] = value if value > 0 else default
     pairing = PairingManager(
         identity_cfg.get("apps_path") or "/etc/rp-server/auth/apps.json",
+        ttl=pair_ttl,
+        now=pairing_cfg.get("clock") or time.time,
         single_owner=bool(pairing_cfg.get("single_owner", False)),
         preserve_admin=bool(pairing_cfg.get("preserve_admin", True)),
+        color_rng=pairing_cfg.get("color_rng"),
+        state_path=pairing_cfg.get("state_path"),
+        audit_path=pairing_cfg.get("audit_path"),
+        **pairing_extra,
     )
+    leds = build_lamp_controller(config)
     try:
         jwt_key = load_or_create(Path(identity_cfg.get("device_key") or os.environ.get("RP_DEVICE_KEY") or DEFAULT_PATH))
     except Exception as exc:
@@ -270,6 +298,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         tls_spki=tls_spki,
         motor_cache_s=float(tui_cfg.get("motor_cache_s", 2.0)),
         identity_cache_s=float(tui_cfg.get("identity_cache_s", 60.0)),
+        extra_features=("pair-color-v1",) if leds.available else (),
     )
 
     # --- protocol ---
@@ -364,6 +393,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         tui=tui,
         board_info=board_info,
         pairing=pairing,
+        leds=leds,
         jwt_key=jwt_key,
         access=access,
         jwt_ttl_s=jwt_ttl_s,

@@ -40,6 +40,10 @@ board, `grpcio-tools` on the build host). The generated bindings under
 | GET | `/identity` | Minimal public handshake view: `server`, `protocolVersion`, `features`, `spkiSha256`, `tlsSpkiSha256`, `tlsEnabled` (no SN/keys/model) |
 | GET | `/public/about` | Unauthenticated limited robot about view (untrusted display data): `server`, `serverVersion`, `protocolVersion`, `features`, `model` |
 | GET | `/api/about` | Authenticated full about view (`read` token): identity/software SN, public key fingerprints, deb package versions (`roboparty-*` / `robopi-*` via `dpkg-query`), hardware status, optional firmware version and product profile |
+| GET | `/api/pairing/apps` | Authenticated paired-device trust list (`read` token): `appKeyId`, `deviceName`, `scopes`, `createdAt`, `revoked`, `revokedAt`, `revokedReason` |
+| DELETE | `/api/pairing/apps/{appKeyId}` | Revoke a paired app key (`control` token); revoked keys are rejected for HTTP/WS auth and reconnects |
+| POST | `/auth/challenge` | App-key HTTP auth: `{appKeyId}` → `{challenge, expiresIn}` for paired/unrevoked keys |
+| POST | `/auth/token` | App-key HTTP auth: `{appKeyId, signature}` over `<appKeyId>:<challenge>` → short-lived Bearer JWT |
 | GET | `/api/status` | Full hardware snapshot |
 | GET | `/sysinfo` | CPU / memory / load |
 | POST | `/debug/notice` | Emit one notice into the live broadcast; **404 unless `RP_DEBUG_API=1`** |
@@ -47,21 +51,38 @@ board, `grpcio-tools` on the build host). The generated bindings under
 | WS | `/ws` | Protobuf binary control/telemetry plus a JSON control plane; Bearer at connect **or** in-band app-key challenge |
 | WS | `/ws-json` | App/diagnostic JSON control/telemetry; Bearer token or app-key challenge; v2 requires WSS |
 
-### Pairing (v2 URI / TLS pin)
+### Pairing (6-digit code session / TLS pin)
 
-- On the robot: `rp-server-pair code` → 6-digit code plus a
-  `roboparty://pair?data=...` URI containing `tlsSpkiSha256`,
-  `deviceSpkiSha256`, board serial, software SN and a device-key signature
-  (TTL 5 min, localhost only).
-- App: Settings → 授权与绑定 → paste the URI (or scan its QR) → save the TLS
-  pin locally → `POST /pair/register` with `{code, appPublicKey, deviceName}`.
-- v2 clients reject trust-all, skip-hostname-verification and plaintext control.
-- Default `pairing.single_owner: true`: a successful new pairing revokes old
-  user app keys (`replaced-by-new-pairing`); admin-scoped keys are preserved.
+- App: Settings → 授权与绑定 → start a pairing session with
+  `POST /pair/session/start` `{appPublicKey, deviceName, method: "code"}`.
+- Robot: the single active pairing session has a short TTL
+  (`pairing.code_ttl_s`, default 120 s) and prints only the one-time 6-digit
+  code to the rp-server service log. The code is never returned over HTTP.
+- App submits `POST /pair/session/verify` with
+  `{sessionId, code, appPublicKey, deviceName}`. On success the server registers
+  the app key and returns a device-key-signed identity payload containing
+  `tlsSpkiSha256`, device key/fingerprint, serial, softwareSn and machineId, so
+  the app saves the TLS pin automatically and needs no manual pin entry.
+- The pairing HTTP path is the only client-side TLS bootstrap (no pin exists
+  yet); subsequent control/query connections pin the saved TLS SPKI and use the
+  app-key challenge or Bearer auth. There is no pairing URI/QR entry point.
+- Default `pairing.single_owner: false`: multiple paired handheld keys coexist
+  and a new pairing keeps previous user app keys valid; previously paired
+  devices authenticate directly with the app-key challenge without pairing
+  again. Legacy `single_owner: true` still revokes old user keys
+  (`replaced-by-new-pairing`) while preserving admin-scoped keys unless
+  `preserve_admin: false`.
 - Registered keys live in `/etc/rp-server/auth/apps.json` (0600):
   `rp-server-pair list` / `rp-server-pair revoke <appKeyId>`.
-- `POST /pair/code`, `GET /pair/apps`, `POST /pair/revoke` are localhost-only;
-  `POST /pair/register` is LAN-facing but requires the code and is rate-limited.
+- Paired apps can authenticate over HTTPS via `POST /auth/challenge` +
+  `POST /auth/token` (signed challenge, same pinned TLS requirement) and then
+  use `GET /api/pairing/apps` / `DELETE /api/pairing/apps/{appKeyId}` to view
+  and revoke trusted devices; revoked keys are rejected for future HTTP/WS
+  authentication, in-band token renewal and subsequent session token checks.
+  Already-established WebSocket connections are not proactively disconnected at
+  revoke time.
+- `GET /pair/apps`, `POST /pair/revoke` remain localhost-only for the robot's
+  local operator CLI; session start/verify are LAN-facing and rate-limited.
 
 ### WSS / JSON gateway
 
@@ -90,9 +111,11 @@ board, `grpcio-tools` on the build host). The generated bindings under
 ### Shared access and control ownership
 
 - HTTP routes require `Authorization: Bearer <token>`: `read` for GET/HEAD and
-  `admin` for writes. `/health`, `/identity` and `/public/about` are public; pairing endpoints
-  retain their local-operator/one-time-code checks. Forwarded client addresses
-  are disabled in the bundled server entrypoint.
+  `admin` for writes (`control` for `/api/pairing/apps*` trust-list management).
+  `/health`, `/identity`, `/public/about` and the pairing/auth challenge routes
+  are public; pairing session endpoints keep their local-operator/one-time-code
+  checks and `/auth/token` requires a valid app-key signature. Forwarded client
+  addresses are disabled in the bundled server entrypoint.
 - `/ws` accepts the same Bearer header at connection time, and otherwise
   authenticates in-band over JSON text frames with the signed app-key challenge.
   A presented-but-invalid Bearer is still fatal: the server rejects the
@@ -111,7 +134,34 @@ board, `grpcio-tools` on the build host). The generated bindings under
   local permissions are rechecked during sessions.
 - After authentication, send text JSON `{"type":"lease.acquire"}`. Both WS
   endpoints reply `{"type":"lease","status":"acquired","ttl_ms":3000,
-  "input_timeout_ms":500}`. A competing session receives `CONTROL_BUSY`.
+  "input_timeout_ms":500}`. Only one session can hold the lease at a time;
+  unpaired/revoked keys cannot authenticate or acquire it.
+- When another paired session already holds control, its `lease.acquire`
+  receives a structured error:
+  `{"type":"error","code":"CONTROL_BUSY","reason":"CONTROL_BUSY_BY_OTHER",
+  "message":"...","owner":{"appKeyId","deviceName"},
+  "takeover":{"request_id","status":"pending","expires_in_ms"}}`.
+  The server sends the current owner a JSON text takeover request:
+  `{"type":"takeover_request","request_id","from_app_key_id",
+  "from_device_name","expires_in_ms","message"}`. Only that owning connection
+  may answer `{"type":"takeover_response","request_id","accept":true|false}`
+  (other sessions get `TAKEOVER_NOT_ALLOWED`; missing/expired/forged ids get
+  `TAKEOVER_REQUEST_INVALID`). The requester receives
+  `{"type":"takeover_result","request_id","status","message"}` with status
+  `accepted` (owner confirmed; owner's lease was released normally without
+  stopping inference or clearing a latched software stop, so the next
+  `lease.acquire` succeeds), `rejected` (owner keeps control), `expired`
+  (`control.takeover_timeout_s`, default 15 s), `released` (owner manually
+  released/disconnected/timed out before confirmation, so no confirmation is
+  needed), `superseded`, or `cancelled` (requester went away). The owner also
+  receives a `takeover_result` acknowledgement for `accepted`/`rejected`.
+- While a session holds an active control lease (including fresh/heartbeat TTL
+  before timeout), `POST /pair/session/start` rejects new code **and** color
+  pairing requests with HTTP 409
+  `{"error":{"code":"PAIR_BUSY_CONTROLLING","message":"..."}}`; no pairing
+  session is created, no code is printed and the LED board is not touched.
+  After the owner releases, disconnects, or its lease expires, pairing works
+  again. A rejected pairing attempt still counts toward HTTP rate limiting.
 - Send `{"type":"heartbeat"}` to renew ownership TTL. Control/joystick/button
   frames must independently stay fresh once input starts. Heartbeats alone do
   not keep stale input active. Use `{"type":"lease.release"}` to release.

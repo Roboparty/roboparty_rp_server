@@ -197,3 +197,37 @@ def test_serial_transport_is_opt_in(tmp_path):
                      "apps_path": str(tmp_path / "apps.json")},
     })
     assert app is not None
+
+def test_code_pairing_bootstrap_and_existing_key_challenge_auth(app):
+    key = ed25519.Ed25519PrivateKey.generate()
+    pub = base64.b64encode(key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo)).decode()
+    session = app.state.pairing.start_session(pub, "phone", "code")
+    other_key = ed25519.Ed25519PrivateKey.generate()
+    other_pub = base64.b64encode(other_key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo)).decode()
+    with TestClient(app) as client:
+        # Session start/verify are the only unauthenticated pairing surface;
+        # ordinary query APIs still reject requests without credentials.
+        assert client.get("/api/about").status_code == 401
+        assert client.get("/tui/health").status_code == 401
+        busy = client.post("/pair/session/start",
+                           json={"appPublicKey": other_pub, "deviceName": "other",
+                                 "method": "code"})
+        assert busy.status_code == 409
+        assert busy.json()["error"]["code"] == "PAIR_SESSION_ACTIVE"
+        verified = client.post("/pair/session/verify", json={
+            "sessionId": session["sessionId"], "code": session["code"],
+            "appPublicKey": pub, "deviceName": "phone"})
+        assert verified.status_code == 200, verified.text
+        app_key_id = verified.json()["appKeyId"]
+        assert verified.json()["identity"]["signature"]
+        # The newly paired key can now authenticate through the app-key
+        # challenge path exactly like a previously paired key.
+        with client.websocket_connect("/ws-json") as ws:
+            authenticate_json(ws, key, app_key_id)
+    with TestClient(app) as client:
+        token, _ = issue_token(app.state.test_key, app_key_id, ["read"], 900)
+        assert client.get("/tui/health", headers=headers(token)).status_code == 200

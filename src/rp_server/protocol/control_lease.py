@@ -104,6 +104,12 @@ class ControlLease:
         async with self._lock:
             await self._expire()
 
+    async def owner_session(self):
+        """Return the current live owner after refreshing expiry, or None."""
+        async with self._lock:
+            await self._expire()
+            return self.owner
+
     async def acquire(self, session, authorize=None):
         async with self._lock:
             await self._expire()

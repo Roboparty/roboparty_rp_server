@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -39,6 +40,7 @@ def create_app(config: dict) -> FastAPI:
     app = FastAPI(title="RoboParty RP Server", version=__version__)
     rt = build_runtime(config, min_jwt_ttl_s=MIN_JWT_TTL_S)
     app.state.pairing = rt.pairing
+    app.state.leds = rt.leds
     app.state.control = rt.lease
     app.state.segment_recorder = rt.segment_recorder
     app.state.rp = rt.rp
@@ -47,7 +49,17 @@ def create_app(config: dict) -> FastAPI:
     app.state.status = rt.status
     app.state.route = rt.route
     app.state.board_about = rt.board_about
-    sessions = ControlSessions(handler=rt.handler, lease=rt.lease, access=rt.access)
+    control_cfg = config.get("control", {}) or {}
+    try:
+        takeover_timeout_s = float(control_cfg.get("takeover_timeout_s", 15.0))
+    except (TypeError, ValueError):
+        takeover_timeout_s = 15.0
+    if takeover_timeout_s <= 0:
+        takeover_timeout_s = 15.0
+    sessions = ControlSessions(
+        handler=rt.handler, lease=rt.lease, access=rt.access,
+        pairing=rt.pairing, takeover_timeout_s=takeover_timeout_s,
+        now=control_cfg.get("takeover_clock") or time.monotonic)
 
     def hardware_ready() -> bool:
         rt.hardware_status["imu"] = rt.imu.ready
@@ -56,12 +68,18 @@ def create_app(config: dict) -> FastAPI:
     @app.middleware("http")
     async def authorize_http(request: Request, call_next):
         path = request.url.path
-        # Pairing keeps its own one-time code / local-operator checks in
+        # Pairing keeps its own session/code and local-operator checks in
         # http/pairing.py; everything else needs a bearer token.
         public = {"/health", "/identity", "/public/about",
-                  "/pair/code", "/pair/register", "/pair/apps", "/pair/revoke"}
+                  "/pair/session/start", "/pair/session/verify",
+                  "/pair/session/replay", "/pair/session/cancel",
+                  "/auth/challenge", "/auth/token",
+                  "/pair/apps", "/pair/revoke"}
         if path not in public:
-            required = "read" if request.method in ("GET", "HEAD") else "admin"
+            if path == "/api/pairing/apps" or path.startswith("/api/pairing/apps/"):
+                required = "read" if request.method in ("GET", "HEAD") else "control"
+            else:
+                required = "read" if request.method in ("GET", "HEAD") else "admin"
             try:
                 rt.access.verify(rt.access.bearer(request.headers.get("authorization")), required)
             except AuthError as exc:
@@ -150,6 +168,10 @@ def create_app(config: dict) -> FastAPI:
         if rt.serial_srv:
             await rt.serial_srv.stop()
         await rt.telemetry.stop()
+        try:
+            await rt.leds.shutdown()
+        except Exception as exc:
+            logger.warning("LED shutdown cleanup failed: %s", exc)
         rt.segment_recorder.close()
         if rt.policy.running:
             await rt.policy.stop()
@@ -175,11 +197,13 @@ def create_app(config: dict) -> FastAPI:
     pairing_routes.register(app, pairing=rt.pairing,
                             board_identity=rt.board_info.identity,
                             tls_cfg=rt.tls_cfg, tls_spki=rt.tls_spki,
-                            jwt_key=rt.jwt_key, software_sn_path=rt.software_sn_path)
+                            jwt_key=rt.jwt_key, jwt_ttl_s=rt.jwt_ttl_s,
+                            software_sn_path=rt.software_sn_path,
+                            lamp=rt.leds, notices=rt.notices, lease=rt.lease)
     tui_routes.register(app, tui=rt.tui)
     json_endpoint.register(app, access=rt.access, pairing=rt.pairing, jwt_key=rt.jwt_key,
                            jwt_ttl_s=rt.jwt_ttl_s, telemetry=rt.telemetry,
-                           sessions=sessions)
+                           sessions=sessions, notices=rt.notices)
     proto_endpoint.register(app, access=rt.access, pairing=rt.pairing, jwt_key=rt.jwt_key,
                             jwt_ttl_s=rt.jwt_ttl_s, telemetry=rt.telemetry,
                             sessions=sessions, hardware_ready=hardware_ready,

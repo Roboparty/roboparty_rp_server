@@ -47,6 +47,7 @@ from ..protocol.notices import NoticeLog
 from ..protocol.status import StatusService
 from ..route import RouteArbiter
 from ..state import AppState
+from .board_about import BoardAbout
 from .bt_server import BTServer
 from .can_joy_listener import CANJoyListener
 from .serial_server import SerialServer
@@ -82,6 +83,7 @@ class Runtime:
     tls_cfg: dict
     tls_spki: str
     software_sn_path: Path
+    board_about: BoardAbout
     handler: Any
     lease: Any
     telemetry: Any
@@ -219,6 +221,11 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
     pairing_cfg = config.get("pairing", {})
     device_identity = identity_fields(identity_cfg)
     software_sn_path = Path(identity_cfg.get("software_sn") or "/etc/roboparty/robot-sn")
+    board_about = BoardAbout(
+        config=config,
+        software_sn_path=software_sn_path,
+        product_path=Path(identity_cfg.get("product_json") or "/etc/roboparty/product.json"),
+    )
     pairing = PairingManager(
         identity_cfg.get("apps_path") or "/etc/rp-server/auth/apps.json",
         single_owner=bool(pairing_cfg.get("single_owner", False)),
@@ -363,6 +370,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         tls_cfg=tls_cfg,
         tls_spki=tls_spki,
         software_sn_path=software_sn_path,
+        board_about=board_about,
         handler=handler,
         lease=lease,
         telemetry=telemetry,

@@ -37,7 +37,9 @@ board, `grpcio-tools` on the build host). The generated bindings under
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/health` | Health check + hardware status |
-| GET | `/identity` | Public robot identity: `serial`, `model`, `machineId` (SN/model from TUI), plus the Ed25519 device key's `spkiSha256`/`devicePublicKey` (cached 60s) |
+| GET | `/identity` | Minimal public handshake view: `server`, `protocolVersion`, `features`, `spkiSha256`, `tlsSpkiSha256`, `tlsEnabled` (no SN/keys/model) |
+| GET | `/public/about` | Unauthenticated limited robot about view (untrusted display data): `server`, `serverVersion`, `protocolVersion`, `features`, `model` |
+| GET | `/api/about` | Authenticated full about view (`read` token): identity/software SN, public key fingerprints, deb package versions (`roboparty-*` / `robopi-*` via `dpkg-query`), hardware status, optional firmware version and product profile |
 | GET | `/api/status` | Full hardware snapshot |
 | GET | `/sysinfo` | CPU / memory / load |
 | POST | `/debug/notice` | Emit one notice into the live broadcast; **404 unless `RP_DEBUG_API=1`** |
@@ -88,7 +90,7 @@ board, `grpcio-tools` on the build host). The generated bindings under
 ### Shared access and control ownership
 
 - HTTP routes require `Authorization: Bearer <token>`: `read` for GET/HEAD and
-  `admin` for writes. `/health` and `/identity` are public; pairing endpoints
+  `admin` for writes. `/health`, `/identity` and `/public/about` are public; pairing endpoints
   retain their local-operator/one-time-code checks. Forwarded client addresses
   are disabled in the bundled server entrypoint.
 - `/ws` accepts the same Bearer header at connection time, and otherwise
@@ -136,11 +138,12 @@ The changes have offline mock tests; they have not been deployed to a robot.
 
 ### Device identity key
 
-`/identity` also exposes the robot's Ed25519 public key:
+`/identity` exposes the device key's `spkiSha256` for the handshake; the
+authenticated `/api/about` view exposes the public identity details:
 
-- `spkiSha256`: SHA-256 of the DER SubjectPublicKeyInfo (pin this in the app)
-- `devicePublicKey`: base64 DER SPKI
-- `deviceKeySource`: key path, or `unavailable`
+- `keys.spkiSha256`: SHA-256 of the DER SubjectPublicKeyInfo (pin this in the app)
+- `keys.devicePublicKey`: base64 DER SPKI
+- `keys.tlsSpkiSha256`: TLS certificate SPKI pin
 
 The private key lives at `/etc/rp-server/auth/device.key` (0600), generated on
 first start. Provision one key per board; never commit it. If the key cannot be

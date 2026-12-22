@@ -18,6 +18,7 @@ from .. import __version__
 from ..auth.app_auth import AuthError
 from .autostart import claim_boot
 from .bootstrap import build_runtime
+from .http import about as about_routes
 from .http import pairing as pairing_routes
 from .http import status as status_routes
 from .http import tui as tui_routes
@@ -45,6 +46,7 @@ def create_app(config: dict) -> FastAPI:
     app.state.notices = rt.notices
     app.state.status = rt.status
     app.state.route = rt.route
+    app.state.board_about = rt.board_about
     sessions = ControlSessions(handler=rt.handler, lease=rt.lease, access=rt.access)
 
     def hardware_ready() -> bool:
@@ -56,8 +58,8 @@ def create_app(config: dict) -> FastAPI:
         path = request.url.path
         # Pairing keeps its own one-time code / local-operator checks in
         # http/pairing.py; everything else needs a bearer token.
-        public = {"/health", "/identity", "/pair/code", "/pair/register",
-                  "/pair/apps", "/pair/revoke"}
+        public = {"/health", "/identity", "/public/about",
+                  "/pair/code", "/pair/register", "/pair/apps", "/pair/revoke"}
         if path not in public:
             required = "read" if request.method in ("GET", "HEAD") else "admin"
             try:
@@ -165,6 +167,11 @@ def create_app(config: dict) -> FastAPI:
                            policy=rt.policy, joy=rt.joy, telemetry=rt.telemetry,
                            motor_errors=rt.board_info.motor_errors,
                            notices=rt.notices, status=rt.status, lease=rt.lease)
+    about_routes.register(app, board_identity=rt.board_info.identity,
+                          board_about=rt.board_about,
+                          hardware_status=rt.hardware_status,
+                          required_hardware=rt.required_hardware,
+                          hardware_ready=hardware_ready)
     pairing_routes.register(app, pairing=rt.pairing,
                             board_identity=rt.board_info.identity,
                             tls_cfg=rt.tls_cfg, tls_spki=rt.tls_spki,

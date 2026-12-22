@@ -73,7 +73,18 @@ def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
 
     @app.get("/identity")
     async def identity():
-        return await board_identity()
+        # Public handshake view only. Full identity/SN/keys live behind the
+        # authenticated /api/about endpoint; /pair/code still uses the full
+        # board_identity() internally.
+        full = await board_identity()
+        return {
+            "server": full.get("server", "rp_server"),
+            "protocolVersion": full.get("protocolVersion"),
+            "features": list(full.get("features") or []),
+            "spkiSha256": full.get("spkiSha256"),
+            "tlsSpkiSha256": full.get("tlsSpkiSha256"),
+            "tlsEnabled": full.get("tlsEnabled"),
+        }
 
     @app.post("/pair/code")
     async def pair_code(request: Request):

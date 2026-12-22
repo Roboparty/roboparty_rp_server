@@ -160,6 +160,8 @@ identity:
   software_sn: "/etc/roboparty/robot-sn"
   # Registered app public keys (0600).
   apps_path: "/etc/rp-server/auth/apps.json"
+  # Optional product profile (board/product/SKU) shown by /api/about.
+  product_json: "/etc/roboparty/product.json"
 
 pairing:
   # Single-owner: a successful new pairing revokes previous user app keys.

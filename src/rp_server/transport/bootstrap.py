@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -226,8 +227,17 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         software_sn_path=software_sn_path,
         product_path=Path(identity_cfg.get("product_json") or "/etc/roboparty/product.json"),
     )
+    try:
+        pair_ttl = int(pairing_cfg.get("code_ttl_s", 120) or 120)
+    except (TypeError, ValueError):
+        logger.warning("Ignoring invalid pairing.code_ttl_s=%r", pairing_cfg.get("code_ttl_s"))
+        pair_ttl = 120
+    if pair_ttl <= 0:
+        pair_ttl = 120
     pairing = PairingManager(
         identity_cfg.get("apps_path") or "/etc/rp-server/auth/apps.json",
+        ttl=pair_ttl,
+        now=pairing_cfg.get("clock") or time.time,
         single_owner=bool(pairing_cfg.get("single_owner", False)),
         preserve_admin=bool(pairing_cfg.get("preserve_admin", True)),
     )

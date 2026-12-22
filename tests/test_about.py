@@ -121,6 +121,8 @@ def test_identity_is_tightened_to_handshake_fields(tmp_path, monkeypatch):
         assert "machineId" not in body
         assert "model" not in body
         assert "devicePublicKey" not in body
+        assert "pair-pin-v2" in body["features"]
+        assert "pair-code-v1" in body["features"]
 
 
 def test_api_about_requires_read_token_and_returns_full_view(tmp_path, monkeypatch):

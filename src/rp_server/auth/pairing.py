@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0
 # Copyright (C) 2026 RoboParty
 
-"""Local pairing: one-time code + registered app public keys.
+"""Pairing sessions: app-initiated, one-time 6-digit code + app public keys.
 
 Flow:
-1. Operator runs ``rp-server-pair code`` on the robot (localhost only).
-2. App sends ``POST /pair/register`` with that code and its public key.
-3. The server stores the app key in ``/etc/rp-server/auth/apps.json`` (0600).
+1. App sends ``POST /pair/session/start`` with its public key and method.
+2. The server creates the single active short-lived session and prints the
+   6-digit code to the service log; the code is never returned over HTTP.
+3. App sends ``POST /pair/session/verify`` with the session id and code.
+4. On success the server stores the app key in
+   ``/etc/rp-server/auth/apps.json`` (0600) and returns a device-signed
+   identity payload (TLS pin, device key, serial/softwareSn/machineId).
 
-The code is one-time and short-lived; it is generated on localhost so a remote
-app cannot self-approve.
+The legacy low-level ``generate_code`` / ``register`` helpers remain for
+local tooling and tests; the HTTP pairing routes use the session flow.
 """
 
 from __future__ import annotations
@@ -30,9 +34,10 @@ from typing import Optional
 logger = logging.getLogger("rp_server.pairing")
 
 DEFAULT_APPS = Path("/etc/rp-server/auth/apps.json")
-CODE_TTL = 300
+CODE_TTL = 120
 MAX_ATTEMPTS = 3
 DEFAULT_SCOPES = ("read", "control")
+PAIR_METHODS = ("code",)
 
 
 class PairingError(RuntimeError):
@@ -84,12 +89,15 @@ class PairingManager:
         self.preserve_admin = bool(preserve_admin)
         self._lock = threading.Lock()
         self._codes: dict[str, dict] = {}
+        self._session: Optional[dict] = None
 
     def _clean(self):
         now = self._now()
         for code in list(self._codes):
             if self._codes[code]["expires"] < now:
                 del self._codes[code]
+        if self._session is not None and self._session["expiresAt"] < now:
+            self._session = None
 
     def generate_code(self) -> dict:
         with self._lock:
@@ -153,6 +161,115 @@ class PairingManager:
             public_app = dict(app)
             public_app["replaced"] = replaced
             return public_app
+
+    def start_session(self, public_key: str, device_name: str = "",
+                      method: str = "code") -> dict:
+        """Start/replace the single active pairing session.
+
+        The returned dict contains the one-time ``code`` for the caller to print;
+        HTTP handlers must strip it before responding.
+        """
+        method = str(method or "code").strip().lower()
+        if method not in PAIR_METHODS:
+            raise PairingError("PAIR_METHOD_UNSUPPORTED",
+                               f"unsupported pairing method: {method}")
+        key_id, normalized = _key_info(public_key)
+        with self._lock:
+            self._clean()
+            now = self._now()
+            active = self._session
+            if active is not None and active["expiresAt"] >= now:
+                if active["appKeyId"] != key_id:
+                    raise PairingError("PAIR_SESSION_ACTIVE",
+                                       "another pairing session is active")
+            code = f"{secrets.randbelow(1_000_000):06d}"
+            session_id = secrets.token_urlsafe(16)
+            expires = int(now + self.ttl)
+            self._session = {
+                "sessionId": session_id,
+                "appKeyId": key_id,
+                "publicKey": normalized,
+                "deviceName": str(device_name or "")[:80],
+                "method": method,
+                "code": code,
+                "expiresAt": expires,
+                "attempts": 0,
+            }
+            logger.info("pairing session started app=%s method=%s ttl=%ss",
+                        key_id, method, self.ttl)
+            return {
+                "sessionId": session_id,
+                "method": method,
+                "expiresAt": expires,
+                "ttl": self.ttl,
+                "code": code,
+            }
+
+    def submit_code(self, session_id: str, public_key: str, code: str,
+                    device_name: str = "") -> dict:
+        key_id, normalized = _key_info(public_key)
+        with self._lock:
+            session = self._session
+            now = self._now()
+            if session is None:
+                raise PairingError("PAIR_SESSION_INVALID",
+                                   "pairing session is invalid or was already used")
+            if session["expiresAt"] < now:
+                self._session = None
+                raise PairingError("PAIR_SESSION_EXPIRED", "pairing session expired")
+            if session["sessionId"] != str(session_id or ""):
+                raise PairingError("PAIR_SESSION_INVALID", "pairing session is invalid")
+            if session["appKeyId"] != key_id:
+                raise PairingError("PAIR_SESSION_MISMATCH",
+                                   "app public key does not match pairing session")
+            if session["method"] != "code":
+                raise PairingError("PAIR_METHOD_UNSUPPORTED",
+                                   "pairing session is not a code session")
+            if session["attempts"] >= MAX_ATTEMPTS:
+                self._session = None
+                raise PairingError("PAIR_CODE_LOCKED", "too many attempts")
+            if not secrets.compare_digest(str(code or "").strip(), session["code"]):
+                session["attempts"] += 1
+                if session["attempts"] >= MAX_ATTEMPTS:
+                    self._session = None
+                    raise PairingError("PAIR_CODE_LOCKED", "too many attempts")
+                raise PairingError("PAIR_CODE_INVALID", "pair code is incorrect")
+            name = str(device_name or "").strip() or session["deviceName"]
+            app = self._register_app(key_id, normalized, name)
+            self._session = None
+            return app
+
+    def _register_app(self, key_id: str, normalized: str,
+                      device_name: str) -> dict:
+        apps = self._load_apps()
+        replaced = []
+        if self.single_owner:
+            for other_id, other in apps.items():
+                if other_id == key_id or other.get("revoked"):
+                    continue
+                if self.preserve_admin and "admin" in set(other.get("scopes") or []):
+                    continue
+                other["revoked"] = True
+                other["revokedAt"] = datetime.datetime.now(
+                    datetime.timezone.utc).isoformat()
+                other["revokedReason"] = "replaced-by-new-pairing"
+                other["replacedBy"] = key_id
+                replaced.append(other_id)
+        app = {
+            "appKeyId": key_id,
+            "publicKey": normalized,
+            "deviceName": device_name[:80],
+            "scopes": list(DEFAULT_SCOPES),
+            "createdAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "revoked": False,
+        }
+        apps[key_id] = app
+        self._save_apps(apps)
+        logger.info("paired app %s (%s); replaced=%d", key_id,
+                    device_name[:40], len(replaced))
+        public_app = dict(app)
+        public_app["replaced"] = replaced
+        return public_app
 
     def get_app(self, app_key_id: str) -> Optional[dict]:
         with self._lock:

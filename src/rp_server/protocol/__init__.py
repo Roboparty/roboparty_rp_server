@@ -7,6 +7,7 @@
 PROTOCOL_VERSION = 2
 PROTOCOL_FEATURES = (
     "pair-pin-v2",
+    "pair-code-v1",
     "policy-ready-v2",
     "stop-receipt-v2",
     "control-lock-v2",

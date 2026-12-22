@@ -56,10 +56,11 @@ def create_app(config: dict) -> FastAPI:
     @app.middleware("http")
     async def authorize_http(request: Request, call_next):
         path = request.url.path
-        # Pairing keeps its own one-time code / local-operator checks in
+        # Pairing keeps its own session/code and local-operator checks in
         # http/pairing.py; everything else needs a bearer token.
         public = {"/health", "/identity", "/public/about",
-                  "/pair/code", "/pair/register", "/pair/apps", "/pair/revoke"}
+                  "/pair/session/start", "/pair/session/verify",
+                  "/pair/apps", "/pair/revoke"}
         if path not in public:
             required = "read" if request.method in ("GET", "HEAD") else "admin"
             try:

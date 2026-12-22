@@ -47,21 +47,27 @@ board, `grpcio-tools` on the build host). The generated bindings under
 | WS | `/ws` | Protobuf binary control/telemetry plus a JSON control plane; Bearer at connect **or** in-band app-key challenge |
 | WS | `/ws-json` | App/diagnostic JSON control/telemetry; Bearer token or app-key challenge; v2 requires WSS |
 
-### Pairing (v2 URI / TLS pin)
+### Pairing (6-digit code session / TLS pin)
 
-- On the robot: `rp-server-pair code` → 6-digit code plus a
-  `roboparty://pair?data=...` URI containing `tlsSpkiSha256`,
-  `deviceSpkiSha256`, board serial, software SN and a device-key signature
-  (TTL 5 min, localhost only).
-- App: Settings → 授权与绑定 → paste the URI (or scan its QR) → save the TLS
-  pin locally → `POST /pair/register` with `{code, appPublicKey, deviceName}`.
-- v2 clients reject trust-all, skip-hostname-verification and plaintext control.
+- App: Settings → 授权与绑定 → start a pairing session with
+  `POST /pair/session/start` `{appPublicKey, deviceName, method: "code"}`.
+- Robot: the single active pairing session has a short TTL
+  (`pairing.code_ttl_s`, default 120 s) and prints only the one-time 6-digit
+  code to the rp-server service log. The code is never returned over HTTP.
+- App submits `POST /pair/session/verify` with
+  `{sessionId, code, appPublicKey, deviceName}`. On success the server registers
+  the app key and returns a device-key-signed identity payload containing
+  `tlsSpkiSha256`, device key/fingerprint, serial, softwareSn and machineId, so
+  the app saves the TLS pin automatically and needs no manual pin entry.
+- The pairing HTTP path is the only client-side TLS bootstrap (no pin exists
+  yet); subsequent control/query connections pin the saved TLS SPKI and use the
+  app-key challenge or Bearer auth. There is no pairing URI/QR entry point.
 - Default `pairing.single_owner: true`: a successful new pairing revokes old
   user app keys (`replaced-by-new-pairing`); admin-scoped keys are preserved.
 - Registered keys live in `/etc/rp-server/auth/apps.json` (0600):
   `rp-server-pair list` / `rp-server-pair revoke <appKeyId>`.
-- `POST /pair/code`, `GET /pair/apps`, `POST /pair/revoke` are localhost-only;
-  `POST /pair/register` is LAN-facing but requires the code and is rate-limited.
+- `GET /pair/apps`, `POST /pair/revoke` are localhost-only; session start/
+  verify are LAN-facing and rate-limited.
 
 ### WSS / JSON gateway
 

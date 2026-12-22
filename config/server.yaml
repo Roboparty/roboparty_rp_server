@@ -164,6 +164,9 @@ identity:
   product_json: "/etc/roboparty/product.json"
 
 pairing:
+  # Pairing session lifetime (seconds). The 6-digit code is printed once to the
+  # service log and is never returned over HTTP.
+  code_ttl_s: 120
   # Single-owner: a successful new pairing revokes previous user app keys.
   # Admin-scoped keys are preserved unless preserve_admin is false.
   single_owner: true

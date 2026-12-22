@@ -128,6 +128,10 @@ def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions,
             if status is not None:
                 await ws.send_bytes(CODEC.encode(status.snapshot()))
             if notices is not None:
+                # One-shot notices (e.g. the pair-ban history warning) go to
+                # the next authenticated connection once, as a fresh banner.
+                await notices.deliver_pending(
+                    lambda env: ws.send_bytes(CODEC.encode(env)))
                 # Sticky notices describe a condition that is either current
                 # (status carries it) or resolved; replaying them would revive
                 # a "unplug the gamepad" banner long after it was fixed.

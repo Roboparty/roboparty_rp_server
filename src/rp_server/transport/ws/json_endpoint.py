@@ -25,7 +25,8 @@ from .auth import JsonAuthSession, auth_fail, auth_result, handshake
 logger = logging.getLogger("rp_server.transport")
 
 
-def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions):
+def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions,
+             notices=None):
     @app.websocket("/ws-json")
     async def ws_json(ws: WebSocket):
         await ws.accept()
@@ -52,6 +53,12 @@ def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions):
                                                     ttl=jwt_ttl_s)
         await ws.send_json(auth_result(session_token, expires_ms))
         logger.info("JSON WSS authenticated: app=%s", app_key_id, extra={"event_type": "auth"})
+        if notices is not None:
+            async def _send_pending(env):
+                payload = telemetry_json(env)
+                if payload:
+                    await ws.send_json(payload)
+            await notices.deliver_pending(_send_pending)
 
         auth_session = JsonAuthSession(ws=ws, access=access, pairing=pairing,
                                        jwt_key=jwt_key, jwt_ttl_s=jwt_ttl_s,

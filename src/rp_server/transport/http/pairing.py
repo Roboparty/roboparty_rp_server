@@ -29,19 +29,21 @@ from fastapi.responses import JSONResponse
 
 from ...auth.pairing import PairingError
 from ...drivers.leds import LampError
+from ...protocol import notices as notice_codes
 
 logger = logging.getLogger("rp_server.transport")
 
 TERMINAL_SESSION_ERRORS = {
     "PAIR_SESSION_EXPIRED",
     "PAIR_SESSION_INVALID",
+    "PAIR_BLOCKED",
     "PAIR_COLOR_LOCKED",
     "PAIR_CODE_LOCKED",
 }
 
 
 def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
-             software_sn_path: Path, lamp=None):
+             software_sn_path: Path, lamp=None, notices=None):
     pair_attempts: dict[str, list] = {}
     color_timers: dict[str, asyncio.Task] = {}
     color_state: dict = {"active": None}
@@ -52,7 +54,7 @@ def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
 
     def _pair_error(exc: PairingError) -> JSONResponse:
         status = {"LOCAL_ONLY": 403, "PAIR_CODE_LOCKED": 429,
-                  "PAIR_COLOR_LOCKED": 429,
+                  "PAIR_COLOR_LOCKED": 429, "PAIR_BLOCKED": 429,
                   "PAIR_SESSION_ACTIVE": 409,
                   "PAIR_SESSION_MISMATCH": 403,
                   "PAIR_CODE_INVALID": 400, "PAIR_CODE_EXPIRED": 400,
@@ -61,9 +63,32 @@ def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
                   "PAIR_METHOD_UNSUPPORTED": 400,
                   "PAIR_COLOR_UNAVAILABLE": 503,
                   "INVALID_PARAMS": 400,
-                  "INVALID_PUBLIC_KEY": 400}.get(exc.code, 400)
-        return JSONResponse({"error": {"code": exc.code, "message": str(exc)}},
-                            status_code=status)
+                  "INVALID_PUBLIC_KEY": 400}.get(exc.code, 429 if exc.code == "PAIR_RATE_LIMITED" else 400)
+        error = {"code": exc.code, "message": str(exc)}
+        if getattr(exc, "remaining_seconds", None) is not None:
+            error["remainingSeconds"] = int(exc.remaining_seconds)
+        if getattr(exc, "blocked_until", None) is not None:
+            error["blockedUntil"] = exc.blocked_until
+        if getattr(exc, "remaining_attempts", None) is not None:
+            error["remainingAttempts"] = int(exc.remaining_attempts)
+        return JSONResponse({"error": error}, status_code=status)
+
+    async def _emit_block_warning(exc: PairingError) -> None:
+        alert = getattr(exc, "alert", None)
+        if exc.code != "PAIR_BLOCKED" or not alert or notices is None:
+            return
+        key_id = str(alert.get("appKeyId", ""))
+        failures = alert.get("failureCount", "?")
+        seconds = alert.get("blockSeconds", 0)
+        text = (f"安全警告：历史配对异常，掌机公钥 {key_id} 因累计 {failures} 次"
+                f"配对验证失败已被禁止配对 {seconds} 秒，请确认现场设备安全")
+        await notices.emit(
+            notice_codes.PAIRING_BLOCK_WARNING,
+            severity="warning",
+            text=text,
+            fields={key: str(value) for key, value in alert.items()},
+            once=True,
+        )
 
     def _rate_limited(request: Request) -> bool:
         client = request.client.host if request.client else "unknown"
@@ -208,6 +233,7 @@ def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
             session = pairing.start_session(
                 public_key, str(body.get("deviceName", "")), method)
         except PairingError as exc:
+            await _emit_block_warning(exc)
             return _pair_error(exc)
         if method == "color":
             # The hidden sequence is for the LED controller only; it is never
@@ -274,6 +300,7 @@ def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
                 if (exc.code in TERMINAL_SESSION_ERRORS
                         and color_state.get("active") == session_id):
                     await _release_color(session_id)
+                await _emit_block_warning(exc)
                 return _pair_error(exc)
             if color_state.get("active") == session_id:
                 await _release_color(session_id)
@@ -290,6 +317,7 @@ def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
                 if (exc.code in TERMINAL_SESSION_ERRORS
                         and color_state.get("active") == session_id):
                     await _release_color(session_id)
+                await _emit_block_warning(exc)
                 return _pair_error(exc)
             if color_state.get("active") == session_id:
                 await _release_color(session_id)
@@ -325,6 +353,7 @@ def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
             if (exc.code in TERMINAL_SESSION_ERRORS
                     and color_state.get("active") == session_id):
                 await _release_color(session_id)
+            await _emit_block_warning(exc)
             return _pair_error(exc)
         if lamp is None or not lamp.available:
             return _pair_error(PairingError(

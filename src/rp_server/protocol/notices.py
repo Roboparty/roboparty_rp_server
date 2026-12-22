@@ -45,6 +45,7 @@ INFERENCE_START_FAILED = "INFERENCE_START_FAILED"
 INFERENCE_STOPPED = "INFERENCE_STOPPED"
 INFERENCE_LOST = "INFERENCE_LOST"
 INFERENCE_RECOVERED = "INFERENCE_RECOVERED"
+PAIRING_BLOCK_WARNING = "PAIRING_BLOCK_WARNING"
 
 
 class NoticeLog:
@@ -55,6 +56,12 @@ class NoticeLog:
         self._capacity = capacity
         self._items: list[status_pb2.Notice] = []
         self._seq = 0
+        # One-shot notices (e.g. the pair-ban security warning) are persisted
+        # in the ring but excluded from regular replay; the next authenticated
+        # connection claims them once.
+        self._once: set[int] = set()
+        self._pending: list[int] = []
+        self._inflight: set[int] = set()
         self._lock = asyncio.Lock()
         self._load()
 
@@ -69,7 +76,7 @@ class NoticeLog:
         """Envelopes for every retained notice newer than ``after_seq``."""
         out = []
         for notice in self._items:
-            if notice.seq <= after_seq:
+            if notice.seq <= after_seq or notice.seq in self._once:
                 continue
             env = Envelope()
             env.notice.CopyFrom(notice)
@@ -77,7 +84,8 @@ class NoticeLog:
         return out
 
     async def emit(self, code: str, *, severity: str = "info", text: str = "",
-                   fields: Optional[dict] = None, sticky: bool = False) -> Envelope:
+                   fields: Optional[dict] = None, sticky: bool = False,
+                   once: bool = False) -> Envelope:
         async with self._lock:
             self._seq += 1
             notice = status_pb2.Notice(
@@ -93,17 +101,81 @@ class NoticeLog:
             self._items.append(notice)
             if len(self._items) > self._capacity:
                 del self._items[: len(self._items) - self._capacity]
+            if once:
+                self._once.add(notice.seq)
+                self._pending.append(notice.seq)
+            kept = {item.seq for item in self._items}
+            self._pending = [seq for seq in self._pending if seq in kept]
             self._save()
             env = Envelope()
             env.notice.CopyFrom(notice)
         logger.info("notice %s seq=%d %s", code, notice.seq, text,
                     extra={"event_type": "notice", "code": code})
-        if self._broadcast is not None:
+        # One-shot notices are held for the next authenticated connection.
+        if not once and self._broadcast is not None:
             try:
                 await self._broadcast(env)
             except Exception as exc:  # a dead client must not break the caller
                 logger.warning("notice broadcast failed: %s", exc)
         return env
+
+    async def claim_pending(self) -> list[Envelope]:
+        """Claim pending one-shot notices for delivery (not yet consumed).
+
+        They stay persisted as pending until :meth:`ack_pending` is called, so
+        a failed send can be retried by :meth:`nack_pending` and a restart in
+        between never loses the warning.
+        """
+        async with self._lock:
+            by_seq = {item.seq: item for item in self._items}
+            claimed: list[int] = []
+            out: list[Envelope] = []
+            for seq in self._pending:
+                if seq in self._inflight:
+                    continue
+                notice = by_seq.get(seq)
+                if notice is None:
+                    continue
+                self._inflight.add(seq)
+                claimed.append(seq)
+                env = Envelope()
+                env.notice.CopyFrom(notice)
+                env.notice.replayed = False
+                out.append(env)
+            return out
+
+    async def ack_pending(self, seqs) -> None:
+        async with self._lock:
+            ids = {int(seq) for seq in seqs}
+            if not ids:
+                return
+            self._inflight.difference_update(ids)
+            before = list(self._pending)
+            self._pending = [seq for seq in self._pending if seq not in ids]
+            if self._pending != before:
+                self._save()
+
+    async def nack_pending(self, seqs) -> None:
+        async with self._lock:
+            self._inflight.difference_update(int(seq) for seq in seqs)
+
+    async def deliver_pending(self, send) -> int:
+        """Send pending one-shot notices once via ``send(envelope)``."""
+        pending = await self.claim_pending()
+        if not pending:
+            return 0
+        sent: list[int] = []
+        try:
+            for env in pending:
+                await send(env)
+                sent.append(env.notice.seq)
+        except Exception:
+            await self.ack_pending(sent)
+            await self.nack_pending([env.notice.seq for env in pending
+                                     if env.notice.seq not in set(sent)])
+            raise
+        await self.ack_pending(sent)
+        return len(sent)
 
     # ------------------------------------------------------------------
     # Persistence
@@ -131,20 +203,33 @@ class NoticeLog:
                     notice.fields.add(key=str(field.get("key", "")),
                                       value=str(field.get("value", "")))
                 self._items.append(notice)
+                if bool(item.get("once", False)):
+                    self._once.add(notice.seq)
             except (KeyError, TypeError, ValueError):
                 continue
         self._items = self._items[-self._capacity:]
+        kept = {n.seq for n in self._items}
+        self._once = {seq for seq in self._once if seq in kept}
         self._seq = max((n.seq for n in self._items), default=0)
+        try:
+            pending = [int(seq) for seq in raw.get("pending", [])]
+        except (TypeError, ValueError):
+            pending = []
+        self._pending = [seq for seq in dict.fromkeys(pending) if seq in kept]
 
     def _save(self) -> None:
         if self._path is None:
             return
-        payload = {"items": [
-            {"seq": n.seq, "code": n.code, "severity": int(n.severity),
-             "text": n.text, "at_ms": n.at_ms, "sticky": n.sticky,
-             "fields": [{"key": f.key, "value": f.value} for f in n.fields]}
-            for n in self._items
-        ]}
+        payload = {
+            "items": [
+                {"seq": n.seq, "code": n.code, "severity": int(n.severity),
+                 "text": n.text, "at_ms": n.at_ms, "sticky": n.sticky,
+                 "once": n.seq in self._once,
+                 "fields": [{"key": f.key, "value": f.value} for f in n.fields]}
+                for n in self._items
+            ],
+            "pending": list(self._pending),
+        }
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=str(self._path.parent),

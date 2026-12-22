@@ -183,11 +183,11 @@ def create_app(config: dict) -> FastAPI:
                             board_identity=rt.board_info.identity,
                             tls_cfg=rt.tls_cfg, tls_spki=rt.tls_spki,
                             jwt_key=rt.jwt_key, software_sn_path=rt.software_sn_path,
-                            lamp=rt.leds)
+                            lamp=rt.leds, notices=rt.notices)
     tui_routes.register(app, tui=rt.tui)
     json_endpoint.register(app, access=rt.access, pairing=rt.pairing, jwt_key=rt.jwt_key,
                            jwt_ttl_s=rt.jwt_ttl_s, telemetry=rt.telemetry,
-                           sessions=sessions)
+                           sessions=sessions, notices=rt.notices)
     proto_endpoint.register(app, access=rt.access, pairing=rt.pairing, jwt_key=rt.jwt_key,
                             jwt_ttl_s=rt.jwt_ttl_s, telemetry=rt.telemetry,
                             sessions=sessions, hardware_ready=hardware_ready,

@@ -168,6 +168,12 @@ pairing:
   # code is printed once to the service log and is never returned over HTTP;
   # the 4-color sequence is never logged or returned by the public API.
   code_ttl_s: 120
+  # Cumulative verification failures per handheld public key (code and color
+  # both count). The 6th failure blocks only that key for 2 hours. Failure
+  # counters/bans persist in pairing-state.json and pairing-audit.jsonl next to
+  # apps.json (0600); no answer/private key/full public key is written there.
+  max_failures: 6
+  block_seconds: 7200
   # Single-owner: a successful new pairing revokes previous user app keys.
   # Admin-scoped keys are preserved unless preserve_admin is false.
   single_owner: true

@@ -236,6 +236,17 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         pair_ttl = 120
     if pair_ttl <= 0:
         pair_ttl = 120
+    pairing_extra = {}
+    for cfg_key, arg_key, default in (
+            ("max_failures", "max_failures", 6),
+            ("block_seconds", "block_seconds", 7200)):
+        raw = pairing_cfg.get(cfg_key, default)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            logger.warning("Ignoring invalid pairing.%s=%r", cfg_key, raw)
+            value = default
+        pairing_extra[arg_key] = value if value > 0 else default
     pairing = PairingManager(
         identity_cfg.get("apps_path") or "/etc/rp-server/auth/apps.json",
         ttl=pair_ttl,
@@ -243,6 +254,9 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         single_owner=bool(pairing_cfg.get("single_owner", False)),
         preserve_admin=bool(pairing_cfg.get("preserve_admin", True)),
         color_rng=pairing_cfg.get("color_rng"),
+        state_path=pairing_cfg.get("state_path"),
+        audit_path=pairing_cfg.get("audit_path"),
+        **pairing_extra,
     )
     leds = build_lamp_controller(config)
     try:

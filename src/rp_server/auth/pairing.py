@@ -27,6 +27,7 @@ import datetime
 import hashlib
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import secrets
@@ -40,6 +41,8 @@ logger = logging.getLogger("rp_server.pairing")
 DEFAULT_APPS = Path("/etc/rp-server/auth/apps.json")
 CODE_TTL = 120
 MAX_ATTEMPTS = 3
+MAX_PAIRING_FAILURES = 6
+PAIR_BLOCK_SECONDS = 2 * 60 * 60
 DEFAULT_SCOPES = ("read", "control")
 PAIR_METHODS = ("code", "color")
 PAIR_COLORS = ("red", "yellow", "blue", "green")
@@ -47,9 +50,19 @@ PAIR_COLOR_ROUNDS = 4
 
 
 class PairingError(RuntimeError):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *,
+                 remaining_seconds: Optional[int] = None,
+                 blocked_until: Optional[float] = None,
+                 remaining_attempts: Optional[int] = None,
+                 alert: Optional[dict] = None):
         super().__init__(message)
         self.code = code
+        self.remaining_seconds = remaining_seconds
+        self.blocked_until = blocked_until
+        self.remaining_attempts = remaining_attempts
+        # Only set on the failure that newly triggers a block, for the
+        # one-shot history warning. Never contains the answer or full key.
+        self.alert = alert
 
 
 def _atomic_json(path: Path, data: dict):
@@ -88,8 +101,18 @@ class PairingManager:
     def __init__(self, apps_path: Path = DEFAULT_APPS, ttl: int = CODE_TTL,
                  now=time.time, single_owner: bool = False,
                  preserve_admin: bool = True, color_rng=None,
-                 color_rounds: int = PAIR_COLOR_ROUNDS):
+                 color_rounds: int = PAIR_COLOR_ROUNDS,
+                 state_path: Optional[Path] = None,
+                 audit_path: Optional[Path] = None,
+                 max_failures: int = MAX_PAIRING_FAILURES,
+                 block_seconds: int = PAIR_BLOCK_SECONDS):
         self.apps_path = Path(apps_path)
+        self.state_path = (Path(state_path) if state_path is not None
+                           else self.apps_path.with_name("pairing-state.json"))
+        self.audit_path = (Path(audit_path) if audit_path is not None
+                           else self.apps_path.with_name("pairing-audit.jsonl"))
+        self.max_failures = max(1, int(max_failures))
+        self.block_seconds = max(1, int(block_seconds))
         self.ttl = ttl
         self._now = now
         self.single_owner = bool(single_owner)
@@ -131,6 +154,140 @@ class PairingManager:
     def _save_apps(self, apps: dict):
         _atomic_json(self.apps_path, apps)
 
+    def _load_state(self) -> dict:
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"version": 1, "keys": {}}
+        except (OSError, ValueError) as exc:
+            logger.warning("cannot read pairing state: %s", exc)
+            return {"version": 1, "keys": {}}
+        if not isinstance(data, dict):
+            return {"version": 1, "keys": {}}
+        if not isinstance(data.get("keys"), dict):
+            data["keys"] = {}
+        data.setdefault("version", 1)
+        return data
+
+    def _save_state(self, state: dict):
+        _atomic_json(self.state_path, state)
+
+    def _audit(self, event: str, key_id: str, **fields) -> None:
+        entry = {"at": self._now(), "event": event, "appKeyId": key_id}
+        for key, value in fields.items():
+            if value is not None:
+                entry[key] = value
+        line = json.dumps(entry, ensure_ascii=False, sort_keys=True)
+        try:
+            self.audit_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(str(self.audit_path),
+                         os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, (line + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            logger.warning("pairing audit write failed: %s", exc)
+
+    def _block_error(self, blocked_until: float, now: float) -> PairingError:
+        remaining = max(0, int(math.ceil(blocked_until - now)))
+        return PairingError(
+            "PAIR_BLOCKED",
+            f"pairing is blocked for {remaining} seconds due to too many failed attempts",
+            remaining_seconds=remaining, blocked_until=blocked_until,
+            remaining_attempts=0)
+
+    def _check_blocked(self, key_id: str) -> None:
+        """Raise PAIR_BLOCKED while active; clear an expired block in place.
+
+        Caller must hold ``self._lock``. A ban is per app public key, so another
+        handheld key can still pair freely.
+        """
+        now = self._now()
+        state = self._load_state()
+        keys = state["keys"]
+        record = keys.get(key_id)
+        if not isinstance(record, dict):
+            return
+        raw_until = record.get("blockedUntil")
+        if not raw_until:
+            return
+        try:
+            blocked_until = float(raw_until)
+        except (TypeError, ValueError):
+            blocked_until = 0.0
+        if blocked_until > now:
+            raise self._block_error(blocked_until, now)
+        keys.pop(key_id, None)
+        self._save_state(state)
+        self._audit("pairing_block_expired", key_id, blockedUntil=blocked_until)
+
+    def _record_failure(self, key_id: str, method: str, code: str,
+                        message: str) -> PairingError:
+        """Count one verification failure for ``key_id``; block on the 6th.
+
+        Caller must hold ``self._lock``.
+        """
+        now = self._now()
+        state = self._load_state()
+        keys = state["keys"]
+        record = keys.get(key_id)
+        if not isinstance(record, dict):
+            record = {}
+        failures = int(record.get("failures") or 0) + 1
+        record["appKeyId"] = key_id
+        record["failures"] = failures
+        if not record.get("firstFailureAt"):
+            record["firstFailureAt"] = now
+        record["lastFailureAt"] = now
+        remaining_attempts = max(0, self.max_failures - failures)
+        if failures >= self.max_failures:
+            blocked_until = now + self.block_seconds
+            record["blockedUntil"] = blocked_until
+            record["blockedAt"] = now
+            keys[key_id] = record
+            self._save_state(state)
+            alert = {
+                "appKeyId": key_id,
+                "failureCount": failures,
+                "method": method,
+                "blockedUntil": blocked_until,
+                "blockSeconds": self.block_seconds,
+            }
+            self._audit("pairing_blocked", key_id, method=method,
+                        failureCount=failures, blockedUntil=blocked_until,
+                        blockSeconds=self.block_seconds, reason=code)
+            logger.warning("pairing blocked app=%s failures=%d until=%.0f",
+                           key_id, failures, blocked_until)
+            # A banned key must not keep the single active session hostage.
+            if (self._session is not None
+                    and self._session.get("appKeyId") == key_id):
+                self._session = None
+            return PairingError(
+                "PAIR_BLOCKED",
+                f"pairing blocked for {self.block_seconds} seconds after "
+                f"{self.max_failures} failed attempts",
+                remaining_seconds=self.block_seconds,
+                blocked_until=blocked_until,
+                remaining_attempts=0,
+                alert=alert)
+        keys[key_id] = record
+        self._save_state(state)
+        self._audit("pairing_failure", key_id, method=method,
+                    failureCount=failures,
+                    remainingAttempts=remaining_attempts, reason=code)
+        return PairingError(
+            code, f"{message} ({remaining_attempts} attempts remaining)",
+            remaining_attempts=remaining_attempts)
+
+    def _clear_failures(self, key_id: str, method: str) -> None:
+        state = self._load_state()
+        if key_id in state["keys"]:
+            state["keys"].pop(key_id, None)
+            self._save_state(state)
+        self._audit("pairing_success", key_id, method=method)
+
     def register(self, code: str, public_key: str, device_name: str = "") -> dict:
         with self._lock:
             self._clean()
@@ -166,6 +323,7 @@ class PairingManager:
             }
             apps[key_id] = app
             self._save_apps(apps)
+            self._clear_failures(key_id, "code")
             del self._codes[code]
             logger.info("paired app %s (%s); replaced=%d", key_id,
                         device_name[:40], len(replaced))
@@ -190,6 +348,7 @@ class PairingManager:
         with self._lock:
             self._clean()
             now = self._now()
+            self._check_blocked(key_id)
             active = self._session
             if active is not None and active["expiresAt"] >= now:
                 if active["appKeyId"] != key_id:
@@ -298,6 +457,7 @@ class PairingManager:
         with self._lock:
             session = self._session
             now = self._now()
+            self._check_blocked(key_id)
             if session is None:
                 if self._expired_session_id == str(session_id or ""):
                     raise PairingError("PAIR_SESSION_EXPIRED", "pairing session expired")
@@ -315,9 +475,6 @@ class PairingManager:
             if session["method"] != "color":
                 raise PairingError("PAIR_METHOD_UNSUPPORTED",
                                    "pairing session is not a color session")
-            if session["attempts"] >= MAX_ATTEMPTS:
-                self._session = None
-                raise PairingError("PAIR_COLOR_LOCKED", "too many attempts")
             return list(session.get("sequence") or [])
 
     def submit_code(self, session_id: str, public_key: str, code: str,
@@ -326,6 +483,7 @@ class PairingManager:
         with self._lock:
             session = self._session
             now = self._now()
+            self._check_blocked(key_id)
             if session is None:
                 if self._expired_session_id == str(session_id or ""):
                     raise PairingError("PAIR_SESSION_EXPIRED", "pairing session expired")
@@ -343,17 +501,12 @@ class PairingManager:
             if session["method"] != "code":
                 raise PairingError("PAIR_METHOD_UNSUPPORTED",
                                    "pairing session is not a code session")
-            if session["attempts"] >= MAX_ATTEMPTS:
-                self._session = None
-                raise PairingError("PAIR_CODE_LOCKED", "too many attempts")
             if not secrets.compare_digest(str(code or "").strip(), session["code"]):
                 session["attempts"] += 1
-                if session["attempts"] >= MAX_ATTEMPTS:
-                    self._session = None
-                    raise PairingError("PAIR_CODE_LOCKED", "too many attempts")
-                raise PairingError("PAIR_CODE_INVALID", "pair code is incorrect")
+                raise self._record_failure(key_id, "code", "PAIR_CODE_INVALID",
+                                           "pair code is incorrect")
             name = str(device_name or "").strip() or session["deviceName"]
-            app = self._register_app(key_id, normalized, name)
+            app = self._register_app(key_id, normalized, name, method="code")
             self._session = None
             return app
 
@@ -368,6 +521,7 @@ class PairingManager:
         with self._lock:
             session = self._session
             now = self._now()
+            self._check_blocked(key_id)
             if session is None:
                 if self._expired_session_id == str(session_id or ""):
                     raise PairingError("PAIR_SESSION_EXPIRED", "pairing session expired")
@@ -385,23 +539,18 @@ class PairingManager:
             if session["method"] != "color":
                 raise PairingError("PAIR_METHOD_UNSUPPORTED",
                                    "pairing session is not a color session")
-            if session["attempts"] >= MAX_ATTEMPTS:
-                self._session = None
-                raise PairingError("PAIR_COLOR_LOCKED", "too many attempts")
             expected = tuple(session.get("sequence") or ())
             if not secrets.compare_digest("|".join(submitted), "|".join(expected)):
                 session["attempts"] += 1
-                if session["attempts"] >= MAX_ATTEMPTS:
-                    self._session = None
-                    raise PairingError("PAIR_COLOR_LOCKED", "too many attempts")
-                raise PairingError("PAIR_COLOR_INVALID", "color sequence is incorrect")
+                raise self._record_failure(key_id, "color", "PAIR_COLOR_INVALID",
+                                           "color sequence is incorrect")
             name = str(device_name or "").strip() or session["deviceName"]
-            app = self._register_app(key_id, normalized, name)
+            app = self._register_app(key_id, normalized, name, method="color")
             self._session = None
             return app
 
     def _register_app(self, key_id: str, normalized: str,
-                      device_name: str) -> dict:
+                      device_name: str, method: str = "code") -> dict:
         apps = self._load_apps()
         replaced = []
         if self.single_owner:
@@ -426,6 +575,7 @@ class PairingManager:
         }
         apps[key_id] = app
         self._save_apps(apps)
+        self._clear_failures(key_id, method)
         logger.info("paired app %s (%s); replaced=%d", key_id,
                     device_name[:40], len(replaced))
         public_app = dict(app)

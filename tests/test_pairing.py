@@ -5,6 +5,7 @@
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -12,13 +13,14 @@ import time
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
 from rp_server.auth.pairing import PairingError, PairingManager
 from rp_server.auth.tls import ensure_self_signed
 from rp_server.drivers.leds import LedBackend
+from rp_server.protocol.codec import Envelope
 from rp_server.transport.ws_server import create_app
 
 
@@ -94,21 +96,70 @@ def test_single_active_session_rejects_other_app_and_restart_invalidates_code(tm
     assert exc.value.code == "PAIR_SESSION_INVALID"
 
 
-def test_repeated_wrong_codes_lock_session(tmp_path):
-    manager = PairingManager(tmp_path / 'apps.json', now=lambda: 1000.0)
+def test_six_wrong_codes_ban_key_for_two_hours_then_expire(tmp_path):
+    clock = [1000.0]
+    manager = PairingManager(tmp_path / 'apps.json', now=lambda: clock[0])
     key, public = app_keypair()
     session = start(manager, public)
     wrong = "000000" if session["code"] != "000000" else "000001"
-    for _ in range(2):
+    for index in range(5):
         with pytest.raises(PairingError) as exc:
             manager.submit_code(session["sessionId"], public, wrong)
         assert exc.value.code == "PAIR_CODE_INVALID"
+        assert exc.value.remaining_attempts == 5 - index
     with pytest.raises(PairingError) as exc:
         manager.submit_code(session["sessionId"], public, wrong)
-    assert exc.value.code == "PAIR_CODE_LOCKED"
+    assert exc.value.code == "PAIR_BLOCKED"
+    assert exc.value.remaining_seconds == 7200
+    assert exc.value.blocked_until == 1000.0 + 7200
+    assert exc.value.alert["appKeyId"]
+
+    # The blocked key cannot start a new session and the active session was
+    # dropped so another key is not held hostage.
+    clock[0] += 100
     with pytest.raises(PairingError) as exc:
-        manager.submit_code(session["sessionId"], public, session["code"])
-    assert exc.value.code == "PAIR_SESSION_INVALID"
+        manager.start_session(public)
+    assert exc.value.code == "PAIR_BLOCKED"
+    assert exc.value.remaining_seconds == 7100
+    assert exc.value.alert is None
+
+    # Another public key is unaffected and can pair normally.
+    _, other_public = app_keypair()
+    other_session = manager.start_session(other_public, "other")
+    other_app = manager.submit_code(other_session["sessionId"], other_public,
+                                    other_session["code"], "other")
+    assert other_app["appKeyId"]
+    assert manager.get_app(other_app["appKeyId"])["revoked"] is False
+
+    # A fresh manager (rp_server restart) still sees the persisted ban.
+    reloaded = PairingManager(tmp_path / 'apps.json', now=lambda: clock[0])
+    with pytest.raises(PairingError) as exc:
+        reloaded.start_session(public)
+    assert exc.value.code == "PAIR_BLOCKED"
+    assert exc.value.remaining_seconds == 7100
+
+    # After the two-hour window the same key can pair again.
+    clock[0] = 1000.0 + 7201
+    fresh = reloaded.start_session(public, "phone")
+    app = reloaded.submit_code(fresh["sessionId"], public, fresh["code"], "phone")
+    assert reloaded.get_app(app["appKeyId"])["revoked"] is False
+
+    state_path = tmp_path / 'pairing-state.json'
+    audit_path = tmp_path / 'pairing-audit.jsonl'
+    assert state_path.stat().st_mode & 0o777 == 0o600
+    assert audit_path.stat().st_mode & 0o777 == 0o600
+    state = json.loads(state_path.read_text())
+    assert public not in state_path.read_text()
+    audit_text = audit_path.read_text()
+    events = [json.loads(line) for line in audit_text.splitlines()]
+    assert "pairing_blocked" in [event["event"] for event in events]
+    assert "pairing_block_expired" in [event["event"] for event in events]
+    blocked = next(event for event in events if event["event"] == "pairing_blocked")
+    assert blocked["failureCount"] == 6
+    assert blocked["method"] == "code"
+    assert public not in audit_text
+    assert wrong not in audit_text
+    assert "signature" not in audit_text.lower()
 
 
 def test_revoke_and_invalid_key(tmp_path):
@@ -450,7 +501,7 @@ def test_http_color_session_displays_timing_replay_and_success_saves_identity(
             assert word not in lowered_log
 
 
-def test_color_wrong_attempts_lock_and_restore_lamp(tmp_path, monkeypatch):
+def test_color_wrong_attempts_ban_on_sixth_and_restore_lamp(tmp_path, monkeypatch):
     app, backend = color_app(tmp_path, monkeypatch)
     key, public = app_keypair()
     with TestClient(app) as client:
@@ -458,13 +509,23 @@ def test_color_wrong_attempts_lock_and_restore_lamp(tmp_path, monkeypatch):
             "appPublicKey": public, "method": "color"}).json()
         assert wait_until(lambda: color_count(backend) == 4)
         wrong = ["green", "green", "green", "green"]
-        for expected in ("PAIR_COLOR_INVALID", "PAIR_COLOR_INVALID",
-                         "PAIR_COLOR_LOCKED"):
+        for index in range(5):
             rejected = client.post("/pair/session/verify", json={
                 "sessionId": started["sessionId"], "colors": wrong,
                 "appPublicKey": public})
-            assert rejected.status_code in (400, 429)
-            assert rejected.json()["error"]["code"] == expected
+            assert rejected.status_code == 400
+            error = rejected.json()["error"]
+            assert error["code"] == "PAIR_COLOR_INVALID"
+            assert error["remainingAttempts"] == 5 - index
+            assert app.state.leds.active is True
+        rejected = client.post("/pair/session/verify", json={
+            "sessionId": started["sessionId"], "colors": wrong,
+            "appPublicKey": public})
+        assert rejected.status_code == 429
+        error = rejected.json()["error"]
+        assert error["code"] == "PAIR_BLOCKED"
+        assert error["remainingSeconds"] == 7200
+        assert error["remainingAttempts"] == 0
         assert app.state.leds.active is False
         assert backend.events.count(("restore",)) == 1
         assert backend.events[-1] == ("restore",)
@@ -472,9 +533,8 @@ def test_color_wrong_attempts_lock_and_restore_lamp(tmp_path, monkeypatch):
             "sessionId": started["sessionId"],
             "colors": ["red", "red", "blue", "green"],
             "appPublicKey": public})
-        assert again.status_code == 400
-        assert again.json()["error"]["code"] in (
-            "PAIR_SESSION_INVALID", "PAIR_SESSION_EXPIRED")
+        assert again.status_code == 429
+        assert again.json()["error"]["code"] == "PAIR_BLOCKED"
 
 
 def test_color_cancel_releases_lamp_and_invalidates_session(tmp_path, monkeypatch):
@@ -560,3 +620,253 @@ def test_old_uri_routes_removed_and_public_surface_tight(tmp_path, monkeypatch):
         assert client.post("/pair/session/start", json={}).status_code == 400
         assert client.get("/api/about").status_code == 401
         assert client.get("/api/status").status_code == 401
+
+
+def _key_id(public_key: str) -> str:
+    return hashlib.sha256(base64.b64decode(public_key)).hexdigest()[:16]
+
+
+def _ws_recv_json(ws, kind):
+    for _ in range(400):
+        message = ws.receive()
+        if message["type"] == "websocket.close":
+            raise AssertionError("websocket closed")
+        raw = message.get("text")
+        if raw is None:
+            continue
+        payload = json.loads(raw)
+        if payload.get("type") == kind:
+            return payload
+    raise AssertionError(f"no {kind!r} message received")
+
+
+def _ws_recv_body(ws, body):
+    for _ in range(400):
+        message = ws.receive()
+        if message["type"] == "websocket.close":
+            raise AssertionError("websocket closed")
+        raw = message.get("bytes")
+        if raw is None:
+            continue
+        env = Envelope()
+        env.ParseFromString(raw)
+        if env.WhichOneof("body") == body:
+            return env
+    raise AssertionError(f"no {body!r} envelope received")
+
+
+def _ws_authenticate(ws, private, key_id):
+    ws.send_json({"type": "auth_request", "device_id": key_id, "timestamp": 0})
+    challenge = _ws_recv_json(ws, "challenge")["challenge_code"]
+    signature = base64.b64encode(
+        private.sign(f"{key_id}:{challenge}".encode(), ec.ECDSA(hashes.SHA256()))
+    ).decode()
+    ws.send_json({"type": "challenge_response", "device_id": key_id,
+                  "signature": signature})
+    assert _ws_recv_json(ws, "auth_result")["ok"] is True
+
+
+def _register_ws_app(app):
+    private = ec.generate_private_key(ec.SECP256R1())
+    der = private.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    public = base64.b64encode(der).decode()
+    pairing = app.state.pairing
+    entry = pairing.register(pairing.generate_code()["code"], public, "watch")
+    return private, entry["appKeyId"], public
+
+
+def test_failures_are_per_key_across_code_and_color_and_audit_redacts(tmp_path):
+    clock = [1000.0]
+    manager = PairingManager(tmp_path / 'apps.json', now=lambda: clock[0],
+                             color_rng=lambda colors: "red")
+    _, public = app_keypair()
+    color_session = manager.start_session(public, "pad", "color")
+    wrong_colors = ["blue", "blue", "blue", "blue"]
+    for _ in range(3):
+        with pytest.raises(PairingError) as exc:
+            manager.submit_color(color_session["sessionId"], public, wrong_colors)
+        assert exc.value.code == "PAIR_COLOR_INVALID"
+    code_session = manager.start_session(public, "pad", "code")
+    wrong = "000000" if code_session["code"] != "000000" else "000001"
+    for _ in range(2):
+        with pytest.raises(PairingError) as exc:
+            manager.submit_code(code_session["sessionId"], public, wrong)
+        assert exc.value.code == "PAIR_CODE_INVALID"
+    with pytest.raises(PairingError) as exc:
+        manager.submit_code(code_session["sessionId"], public, wrong)
+    assert exc.value.code == "PAIR_BLOCKED"
+    assert exc.value.alert["failureCount"] == 6
+    state = json.loads((tmp_path / "pairing-state.json").read_text())
+    key_id = _key_id(public)
+    assert state["keys"][key_id]["failures"] == 6
+    assert state["keys"][key_id]["blockedUntil"] == 1000.0 + 7200
+    audit_text = (tmp_path / "pairing-audit.jsonl").read_text()
+    assert public not in audit_text
+    assert wrong not in audit_text
+    assert code_session["code"] not in audit_text
+    assert "blue" not in audit_text
+    assert "red" not in audit_text
+    assert "signature" not in audit_text.lower()
+
+
+def test_http_ban_survives_restart_reports_remaining_and_isolates_keys(
+        tmp_path, monkeypatch, caplog):
+    clock = [200.0]
+    caplog.set_level(logging.INFO, logger="rp_server.transport")
+    app = make_app(tmp_path, monkeypatch, clock=clock, ttl=120)
+    banned_key, banned_public = app_keypair()
+    _, other_public = app_keypair()
+    with TestClient(app) as client:
+        started = client.post("/pair/session/start", json={
+            "appPublicKey": banned_public, "deviceName": "pad", "method": "code"})
+        assert started.status_code == 200
+        code = re.findall(r"pairing code: (\d{6})", caplog.text)[-1]
+        wrong = "000000" if code != "000000" else "000001"
+        for index in range(5):
+            rejected = client.post("/pair/session/verify", json={
+                "sessionId": started.json()["sessionId"], "code": wrong,
+                "appPublicKey": banned_public, "deviceName": "pad"})
+            assert rejected.status_code == 400
+            error = rejected.json()["error"]
+            assert error["code"] == "PAIR_CODE_INVALID"
+            assert error["remainingAttempts"] == 5 - index
+        rejected = client.post("/pair/session/verify", json={
+            "sessionId": started.json()["sessionId"], "code": wrong,
+            "appPublicKey": banned_public, "deviceName": "pad"})
+        assert rejected.status_code == 429
+        error = rejected.json()["error"]
+        assert error["code"] == "PAIR_BLOCKED"
+        assert error["remainingSeconds"] == 7200
+        assert error["blockedUntil"] == 200.0 + 7200
+        assert error["remainingAttempts"] == 0
+
+        blocked_start = client.post("/pair/session/start", json={
+            "appPublicKey": banned_public, "deviceName": "pad", "method": "code"})
+        assert blocked_start.status_code == 429
+        assert blocked_start.json()["error"]["code"] == "PAIR_BLOCKED"
+        assert blocked_start.json()["error"]["remainingSeconds"] == 7200
+
+        other_start = client.post("/pair/session/start", json={
+            "appPublicKey": other_public, "deviceName": "other", "method": "code"})
+        assert other_start.status_code == 200
+        other_code = re.findall(r"pairing code: (\d{6})", caplog.text)[-1]
+        other_verify = client.post("/pair/session/verify", json={
+            "sessionId": other_start.json()["sessionId"], "code": other_code,
+            "appPublicKey": other_public, "deviceName": "other"})
+        assert other_verify.status_code == 200, other_verify.text
+        assert other_verify.json()["appKeyId"]
+
+    audit_text = (tmp_path / "pairing-audit.jsonl").read_text()
+    assert banned_public not in audit_text
+    assert code not in audit_text
+    assert wrong not in audit_text
+    assert "pairing_blocked" in audit_text
+
+    clock[0] += 100
+    restarted = make_app(tmp_path, monkeypatch, clock=clock, ttl=120)
+    with TestClient(restarted) as client:
+        still = client.post("/pair/session/start", json={
+            "appPublicKey": banned_public, "deviceName": "pad", "method": "code"})
+        assert still.status_code == 429
+        assert still.json()["error"]["code"] == "PAIR_BLOCKED"
+        assert still.json()["error"]["remainingSeconds"] == 7100
+
+        clock[0] += 7200
+        allowed = client.post("/pair/session/start", json={
+            "appPublicKey": banned_public, "deviceName": "pad", "method": "code"})
+        assert allowed.status_code == 200, allowed.text
+        new_code = re.findall(r"pairing code: (\d{6})", caplog.text)[-1]
+        verified = client.post("/pair/session/verify", json={
+            "sessionId": allowed.json()["sessionId"], "code": new_code,
+            "appPublicKey": banned_public, "deviceName": "pad"})
+        assert verified.status_code == 200, verified.text
+
+
+def test_first_connected_device_gets_ban_warning_once_across_restart(
+        tmp_path, monkeypatch, caplog):
+    clock = [300.0]
+    caplog.set_level(logging.INFO, logger="rp_server.transport")
+    app = make_app(tmp_path, monkeypatch, clock=clock, ttl=120)
+    private, key_id, _ = _register_ws_app(app)
+    with TestClient(app) as client:
+        _, banned_public = app_keypair()
+        banned_key_id = _key_id(banned_public)
+        started = client.post("/pair/session/start", json={
+            "appPublicKey": banned_public, "deviceName": "bad", "method": "code"})
+        assert started.status_code == 200
+        code = re.findall(r"pairing code: (\d{6})", caplog.text)[-1]
+        wrong = "000000" if code != "000000" else "000001"
+        rejected = None
+        for _ in range(6):
+            rejected = client.post("/pair/session/verify", json={
+                "sessionId": started.json()["sessionId"], "code": wrong,
+                "appPublicKey": banned_public, "deviceName": "bad"})
+        assert rejected.status_code == 429
+        assert rejected.json()["error"]["code"] == "PAIR_BLOCKED"
+
+    # Restart rp_server before anyone connects: the pending warning persists.
+    clock[0] += 50
+    restarted = make_app(tmp_path, monkeypatch, clock=clock, ttl=120)
+    with TestClient(restarted) as client:
+        with client.websocket_connect(
+                "/ws", subprotocols=["roboparty.v2.proto"]) as ws:
+            _ws_authenticate(ws, private, key_id)
+            assert _ws_recv_body(ws, "conn").conn.protocol_version == 2
+            _ws_recv_body(ws, "status")
+            notice = _ws_recv_body(ws, "notice").notice
+            assert notice.code == "PAIRING_BLOCK_WARNING"
+            assert notice.replayed is False
+            fields = {field.key: field.value for field in notice.fields}
+            assert fields["appKeyId"] == banned_key_id
+            assert fields["failureCount"] == "6"
+            assert banned_public not in notice.text
+            assert banned_public not in str(fields)
+            assert code not in notice.text and wrong not in notice.text
+
+        # The next connection must not receive the one-shot warning again.
+        with client.websocket_connect(
+                "/ws", subprotocols=["roboparty.v2.proto"]) as ws:
+            _ws_authenticate(ws, private, key_id)
+            _ws_recv_body(ws, "conn")
+            _ws_recv_body(ws, "status")
+            ws.send_json({"type": "lease.acquire"})
+            seen_notice = False
+            lease = None
+            for _ in range(100):
+                message = ws.receive()
+                if message.get("text"):
+                    payload = json.loads(message["text"])
+                    if payload.get("type") == "lease":
+                        lease = payload
+                        break
+                elif message.get("bytes"):
+                    env = Envelope()
+                    env.ParseFromString(message["bytes"])
+                    if env.WhichOneof("body") == "notice":
+                        seen_notice = True
+            assert lease is not None and lease["status"] == "acquired"
+            assert seen_notice is False
+
+    # Consumed warning stays consumed across another restart.
+    restarted_again = make_app(tmp_path, monkeypatch, clock=clock, ttl=120)
+    with TestClient(restarted_again) as client:
+        with client.websocket_connect(
+                "/ws", subprotocols=["roboparty.v2.proto"]) as ws:
+            _ws_authenticate(ws, private, key_id)
+            _ws_recv_body(ws, "conn")
+            _ws_recv_body(ws, "status")
+            ws.send_json({"type": "lease.acquire"})
+            seen_notice = False
+            for _ in range(100):
+                message = ws.receive()
+                if message.get("text"):
+                    payload = json.loads(message["text"])
+                    if payload.get("type") == "lease":
+                        break
+                elif message.get("bytes"):
+                    env = Envelope()
+                    env.ParseFromString(message["bytes"])
+                    if env.WhichOneof("body") == "notice":
+                        seen_notice = True
+            assert seen_notice is False

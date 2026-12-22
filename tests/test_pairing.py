@@ -3,10 +3,12 @@
 
 """App-initiated 6-digit code pairing sessions and signed identity payload."""
 
+import asyncio
 import base64
 import json
 import logging
 import re
+import time
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -16,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from rp_server.auth.pairing import PairingError, PairingManager
 from rp_server.auth.tls import ensure_self_signed
+from rp_server.drivers.leds import LedBackend
 from rp_server.transport.ws_server import create_app
 
 
@@ -172,7 +175,8 @@ print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}))
 """
 
 
-def make_app(tmp_path, monkeypatch, clock=None, ttl=2):
+def make_app(tmp_path, monkeypatch, clock=None, ttl=2, leds=None,
+             pairing_extra=None, real_clock=False):
     monkeypatch.delenv("RP_SERVICE_TOKEN", raising=False)
     monkeypatch.delenv("RP_DEVICE_KEY", raising=False)
     exe = tmp_path / "robopi-tui"
@@ -184,18 +188,25 @@ def make_app(tmp_path, monkeypatch, clock=None, ttl=2):
     keyfile = tmp_path / "tls.key"
     assert ensure_self_signed(cert, keyfile)
     clock = clock or [100.0]
-    app = create_app({
+    pairing_cfg = {"code_ttl_s": ttl, "clock": lambda: clock[0]}
+    if real_clock:
+        pairing_cfg.pop("clock")
+    pairing_cfg.update(pairing_extra or {})
+    config = {
         "server": {"mock": True},
         "transports": {},
         "tui": {"enabled": True, "executable": str(exe)},
         "tls": {"enabled": True, "certfile": str(cert), "keyfile": str(keyfile)},
-        "pairing": {"code_ttl_s": ttl, "clock": lambda: clock[0]},
+        "pairing": pairing_cfg,
         "identity": {
             "device_key": str(tmp_path / "key"),
             "apps_path": str(tmp_path / "apps.json"),
             "software_sn": str(sn),
         },
-    })
+    }
+    if leds is not None:
+        config["leds"] = leds
+    app = create_app(config)
     app.state.rp.joy.reset = Mock()
     app.state.rp.motors.clear_errors = Mock()
     app.state.rp.policy.stop = AsyncMock()
@@ -285,6 +296,258 @@ def test_http_session_prints_only_code_and_returns_signed_identity(tmp_path, mon
             "appPublicKey": public})
         assert expired.status_code == 400
         assert expired.json()["error"]["code"] in ("PAIR_SESSION_EXPIRED", "PAIR_SESSION_INVALID")
+
+
+class FakeLedBackend(LedBackend):
+    def __init__(self):
+        self.available = True
+        self.events = []
+
+    def set_color(self, rgb):
+        self.events.append(("color", tuple(rgb)))
+
+    def all_off(self):
+        self.events.append(("off",))
+
+    def restore_default(self):
+        self.events.append(("restore",))
+
+
+def fake_sleep(backend):
+    async def sleep(duration):
+        backend.events.append(("sleep", duration))
+        await asyncio.sleep(0)
+    return sleep
+
+
+def wait_until(predicate, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def color_count(backend):
+    return sum(1 for event in backend.events if event[0] == "color")
+
+
+def color_app(tmp_path, monkeypatch, sequence=("red", "red", "blue", "green"),
+              ttl=60, **kwargs):
+    backend = FakeLedBackend()
+    picks = iter(sequence)
+
+    def choice(colors):
+        return next(picks)
+
+    app = make_app(
+        tmp_path, monkeypatch, ttl=ttl,
+        leds={"backend": backend, "sleep": fake_sleep(backend)},
+        pairing_extra={"color_rng": choice},
+        **kwargs,
+    )
+    return app, backend
+
+
+def test_http_color_session_displays_timing_replay_and_success_saves_identity(
+        tmp_path, monkeypatch, caplog):
+    clock = [100.0]
+    app, backend = color_app(tmp_path, monkeypatch, clock=clock, ttl=60)
+    key, public = app_keypair()
+    caplog.set_level(logging.DEBUG)
+    with TestClient(app) as client:
+        identity = client.get("/identity").json()
+        assert "pair-color-v1" in identity["features"]
+
+        started = client.post("/pair/session/start",
+                              json={"appPublicKey": public,
+                                    "deviceName": "handheld",
+                                    "method": "color"})
+        assert started.status_code == 200, started.text
+        body = started.json()
+        assert set(body) == {"sessionId", "method", "expiresAt", "ttl", "timing"}
+        assert body["method"] == "color"
+        assert body["timing"] == {
+            "prepareS": 3.0, "onS": 1.5, "gapS": 0.5, "count": 4,
+        }
+        lowered = started.text.lower()
+        for word in ("red", "yellow", "blue", "green", "sequence"):
+            assert word not in lowered
+
+        assert wait_until(lambda: color_count(backend) == 4
+                          and backend.events[-1] == ("off",))
+        assert sum(1 for event in backend.events if event[0] == "sleep"
+                   and event[1] == 3.0) == 1
+        assert sum(1 for event in backend.events if event[0] == "sleep"
+                   and event[1] == 1.5) == 4
+        assert sum(1 for event in backend.events if event[0] == "sleep"
+                   and event[1] == 0.5) == 3
+        # Initial all-off takeover precedes the preparation delay.
+        assert backend.events[0] == ("off",)
+        assert backend.events[1] == ("sleep", 3.0)
+        assert [event[1] for event in backend.events if event[0] == "color"] == [
+            (255, 0, 0), (255, 0, 0), (0, 0, 255), (0, 255, 0),
+        ]
+        # No auto-loop.
+        settled = len(backend.events)
+        time.sleep(0.05)
+        assert len(backend.events) == settled
+
+        before_replay = len(backend.events)
+        replayed = client.post("/pair/session/replay", json={
+            "sessionId": body["sessionId"], "appPublicKey": public})
+        assert replayed.status_code == 200, replayed.text
+        assert replayed.json()["ok"] is True
+        assert "timing" in replayed.json()
+        assert wait_until(lambda: color_count(backend) == 8
+                          and backend.events[-1] == ("off",))
+        assert backend.events[before_replay:] == [
+            ("off",), ("sleep", 3.0),
+            ("color", (255, 0, 0)), ("sleep", 1.5), ("off",), ("sleep", 0.5),
+            ("color", (255, 0, 0)), ("sleep", 1.5), ("off",), ("sleep", 0.5),
+            ("color", (0, 0, 255)), ("sleep", 1.5), ("off",), ("sleep", 0.5),
+            ("color", (0, 255, 0)), ("sleep", 1.5), ("off",),
+        ]
+
+        wrong = client.post("/pair/session/verify", json={
+            "sessionId": body["sessionId"],
+            "colors": ["green", "green", "green", "green"],
+            "appPublicKey": public, "deviceName": "handheld"})
+        assert wrong.status_code == 400
+        assert wrong.json()["error"]["code"] == "PAIR_COLOR_INVALID"
+        assert ("restore",) not in backend.events
+        assert app.state.leds.active is True
+
+        verified = client.post("/pair/session/verify", json={
+            "sessionId": body["sessionId"],
+            "colors": ["red", "red", "blue", "green"],
+            "appPublicKey": public, "deviceName": "handheld"})
+        assert verified.status_code == 200, verified.text
+        result = verified.json()
+        assert result["ok"] is True
+        assert result["appKeyId"]
+        assert result["identity"]["tlsSpkiSha256"]
+        assert result["identity"]["deviceSpkiSha256"]
+        assert "sequence" not in result
+        assert "colors" not in result
+        assert backend.events[-2:] == [("off",), ("restore",)]
+        assert backend.events.count(("restore",)) == 1
+        assert app.state.leds.active is False
+
+        again = client.post("/pair/session/verify", json={
+            "sessionId": body["sessionId"],
+            "colors": ["red", "red", "blue", "green"],
+            "appPublicKey": public})
+        assert again.status_code == 400
+        assert again.json()["error"]["code"] == "PAIR_SESSION_INVALID"
+
+        # The hidden answer must not appear in any server log record.
+        messages = " ".join(record.getMessage() for record in caplog.records
+                            if record.name.startswith("rp_server"))
+        lowered_log = messages.lower()
+        for word in ("yellow", "blue", "green", "red red", "signature"):
+            assert word not in lowered_log
+
+
+def test_color_wrong_attempts_lock_and_restore_lamp(tmp_path, monkeypatch):
+    app, backend = color_app(tmp_path, monkeypatch)
+    key, public = app_keypair()
+    with TestClient(app) as client:
+        started = client.post("/pair/session/start", json={
+            "appPublicKey": public, "method": "color"}).json()
+        assert wait_until(lambda: color_count(backend) == 4)
+        wrong = ["green", "green", "green", "green"]
+        for expected in ("PAIR_COLOR_INVALID", "PAIR_COLOR_INVALID",
+                         "PAIR_COLOR_LOCKED"):
+            rejected = client.post("/pair/session/verify", json={
+                "sessionId": started["sessionId"], "colors": wrong,
+                "appPublicKey": public})
+            assert rejected.status_code in (400, 429)
+            assert rejected.json()["error"]["code"] == expected
+        assert app.state.leds.active is False
+        assert backend.events.count(("restore",)) == 1
+        assert backend.events[-1] == ("restore",)
+        again = client.post("/pair/session/verify", json={
+            "sessionId": started["sessionId"],
+            "colors": ["red", "red", "blue", "green"],
+            "appPublicKey": public})
+        assert again.status_code == 400
+        assert again.json()["error"]["code"] in (
+            "PAIR_SESSION_INVALID", "PAIR_SESSION_EXPIRED")
+
+
+def test_color_cancel_releases_lamp_and_invalidates_session(tmp_path, monkeypatch):
+    app, backend = color_app(tmp_path, monkeypatch)
+    key, public = app_keypair()
+    with TestClient(app) as client:
+        started = client.post("/pair/session/start", json={
+            "appPublicKey": public, "method": "color"}).json()
+        cancel = client.post("/pair/session/cancel", json={
+            "sessionId": started["sessionId"], "appPublicKey": public})
+        assert cancel.status_code == 200, cancel.text
+        assert cancel.json() == {"ok": True}
+        assert app.state.leds.active is False
+        assert backend.events[-1] == ("restore",)
+        assert backend.events.count(("restore",)) == 1
+        # Cancellation is idempotent and never restores twice.
+        cancel_again = client.post("/pair/session/cancel", json={
+            "sessionId": started["sessionId"], "appPublicKey": public})
+        assert cancel_again.status_code == 200
+        assert backend.events.count(("restore",)) == 1
+        verify = client.post("/pair/session/verify", json={
+            "sessionId": started["sessionId"],
+            "colors": ["red", "red", "blue", "green"],
+            "appPublicKey": public})
+        assert verify.status_code == 400
+        assert verify.json()["error"]["code"] in (
+            "PAIR_SESSION_INVALID", "PAIR_SESSION_EXPIRED")
+        replay = client.post("/pair/session/replay", json={
+            "sessionId": started["sessionId"], "appPublicKey": public})
+        assert replay.status_code == 400
+
+
+def test_color_session_timeout_releases_lamp_and_reports_expired(tmp_path, monkeypatch):
+    app, backend = color_app(tmp_path, monkeypatch, ttl=1, real_clock=True)
+    key, public = app_keypair()
+    with TestClient(app) as client:
+        started = client.post("/pair/session/start", json={
+            "appPublicKey": public, "method": "color"})
+        assert started.status_code == 200, started.text
+        session_id = started.json()["sessionId"]
+        assert wait_until(lambda: ("restore",) in backend.events, timeout=3.0)
+        assert app.state.leds.active is False
+        assert backend.events.count(("restore",)) == 1
+        expired = client.post("/pair/session/verify", json={
+            "sessionId": session_id,
+            "colors": ["red", "red", "blue", "green"],
+            "appPublicKey": public})
+        assert expired.status_code == 400
+        assert expired.json()["error"]["code"] == "PAIR_SESSION_EXPIRED"
+        replay = client.post("/pair/session/replay", json={
+            "sessionId": session_id, "appPublicKey": public})
+        assert replay.status_code == 400
+        assert replay.json()["error"]["code"] == "PAIR_SESSION_EXPIRED"
+        assert backend.events.count(("restore",)) == 1
+
+
+def test_color_method_disabled_without_led_falls_back_to_code(tmp_path, monkeypatch):
+    app = make_app(tmp_path, monkeypatch, leds={"enabled": False},
+                   pairing_extra={})
+    key, public = app_keypair()
+    with TestClient(app) as client:
+        identity = client.get("/identity").json()
+        assert "pair-color-v1" not in identity["features"]
+        unsupported = client.post("/pair/session/start", json={
+            "appPublicKey": public, "method": "color"})
+        assert unsupported.status_code == 400
+        assert unsupported.json()["error"]["code"] == "PAIR_METHOD_UNSUPPORTED"
+        started = client.post("/pair/session/start", json={
+            "appPublicKey": public, "method": "code"})
+        assert started.status_code == 200, started.text
+        assert started.json()["method"] == "code"
+        assert "sequence" not in started.text.lower()
+        assert "timing" not in started.json()
 
 
 def test_old_uri_routes_removed_and_public_surface_tight(tmp_path, monkeypatch):

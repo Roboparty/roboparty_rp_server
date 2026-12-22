@@ -164,13 +164,27 @@ identity:
   product_json: "/etc/roboparty/product.json"
 
 pairing:
-  # Pairing session lifetime (seconds). The 6-digit code is printed once to the
-  # service log and is never returned over HTTP.
+  # Pairing session lifetime (seconds) for code and color sessions. The 6-digit
+  # code is printed once to the service log and is never returned over HTTP;
+  # the 4-color sequence is never logged or returned by the public API.
   code_ttl_s: 120
   # Single-owner: a successful new pairing revokes previous user app keys.
   # Admin-scoped keys are preserved unless preserve_admin is false.
   single_owner: true
   preserve_admin: true
+
+# RP1 chest WS2812 light board (roboparty_leds / /dev/robopi-ws2812).
+# Missing device/library disables color pairing and leaves 6-digit code only.
+leds:
+  enabled: true
+  device_path: "/dev/robopi-ws2812"
+  restore_service: "robopi-ws2812-white.service"
+  # Color-sequence pairing timing (seconds): all-off preparation, each color
+  # on, and the off gap between colors. 4 rounds; no auto-loop.
+  prepare_s: 3.0
+  on_s: 1.5
+  gap_s: 0.5
+  count: 4
 
 tui:
   # Board-management backend: robopi-tui JSON-RPC (`robopi-tui rpc --protocol 1`).

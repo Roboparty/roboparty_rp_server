@@ -26,7 +26,7 @@ Depends: roboparty-base (>= 1.0.0),
          python3-evdev,
          python3-serial-asyncio,
          ${misc:Depends}
-Recommends: python3-bluez, python3-dbus, python3-gi
+Recommends: python3-bluez, python3-dbus, python3-gi, robopi-addon
 Description: RoboParty unified web backend server
  FastAPI + WebSocket server providing the roboparty.v1 protobuf
  protocol for gamepad, Android app, head unit, MCP, and backpack

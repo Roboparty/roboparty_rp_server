@@ -39,6 +39,7 @@ def create_app(config: dict) -> FastAPI:
     app = FastAPI(title="RoboParty RP Server", version=__version__)
     rt = build_runtime(config, min_jwt_ttl_s=MIN_JWT_TTL_S)
     app.state.pairing = rt.pairing
+    app.state.leds = rt.leds
     app.state.control = rt.lease
     app.state.segment_recorder = rt.segment_recorder
     app.state.rp = rt.rp
@@ -60,6 +61,7 @@ def create_app(config: dict) -> FastAPI:
         # http/pairing.py; everything else needs a bearer token.
         public = {"/health", "/identity", "/public/about",
                   "/pair/session/start", "/pair/session/verify",
+                  "/pair/session/replay", "/pair/session/cancel",
                   "/pair/apps", "/pair/revoke"}
         if path not in public:
             required = "read" if request.method in ("GET", "HEAD") else "admin"
@@ -151,6 +153,10 @@ def create_app(config: dict) -> FastAPI:
         if rt.serial_srv:
             await rt.serial_srv.stop()
         await rt.telemetry.stop()
+        try:
+            await rt.leds.shutdown()
+        except Exception as exc:
+            logger.warning("LED shutdown cleanup failed: %s", exc)
         rt.segment_recorder.close()
         if rt.policy.running:
             await rt.policy.stop()
@@ -176,7 +182,8 @@ def create_app(config: dict) -> FastAPI:
     pairing_routes.register(app, pairing=rt.pairing,
                             board_identity=rt.board_info.identity,
                             tls_cfg=rt.tls_cfg, tls_spki=rt.tls_spki,
-                            jwt_key=rt.jwt_key, software_sn_path=rt.software_sn_path)
+                            jwt_key=rt.jwt_key, software_sn_path=rt.software_sn_path,
+                            lamp=rt.leds)
     tui_routes.register(app, tui=rt.tui)
     json_endpoint.register(app, access=rt.access, pairing=rt.pairing, jwt_key=rt.jwt_key,
                            jwt_ttl_s=rt.jwt_ttl_s, telemetry=rt.telemetry,

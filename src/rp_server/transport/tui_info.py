@@ -21,7 +21,7 @@ logger = logging.getLogger("rp_server.transport")
 
 class BoardInfo:
     def __init__(self, *, tui, motors, mock, device_identity, tls_cfg, tls_spki,
-                 motor_cache_s=2.0, identity_cache_s=60.0):
+                 motor_cache_s=2.0, identity_cache_s=60.0, extra_features=()):
         self._tui = tui
         self._motors = motors
         self._mock = mock
@@ -30,6 +30,7 @@ class BoardInfo:
         self._tls_spki = tls_spki
         self._motor_cache_s = motor_cache_s
         self._identity_cache_s = identity_cache_s
+        self._extra_features = tuple(extra_features or ())
         self._motor_cache = {"at": 0.0, "rows": []}
         self._identity_cache = {"at": 0.0, "data": {}}
 
@@ -76,7 +77,10 @@ class BoardInfo:
             "hostname": "",
             "identitySource": "unavailable",
             "protocolVersion": PROTOCOL_VERSION,
-            "features": list(PROTOCOL_FEATURES),
+            "features": list(PROTOCOL_FEATURES) + [
+                feature for feature in self._extra_features
+                if feature not in PROTOCOL_FEATURES
+            ],
             "server": "rp_server",
             "spkiSha256": self._device_identity["spkiSha256"],
             "devicePublicKey": self._device_identity["devicePublicKey"],

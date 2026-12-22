@@ -21,17 +21,21 @@ import asyncio
 import base64
 import json
 import logging
+import secrets
 import time
 from pathlib import Path
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
+from ...auth.app_auth import issue_token, verify_app_signature
 from ...auth.pairing import PairingError
 from ...drivers.leds import LampError
 from ...protocol import notices as notice_codes
 
 logger = logging.getLogger("rp_server.transport")
+
+AUTH_CHALLENGE_TTL_S = 10
 
 TERMINAL_SESSION_ERRORS = {
     "PAIR_SESSION_EXPIRED",
@@ -43,10 +47,38 @@ TERMINAL_SESSION_ERRORS = {
 
 
 def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
-             software_sn_path: Path, lamp=None, notices=None):
+             jwt_ttl_s: int = 900, software_sn_path: Path, lamp=None, notices=None):
     pair_attempts: dict[str, list] = {}
     color_timers: dict[str, asyncio.Task] = {}
     color_state: dict = {"active": None}
+    http_challenges: dict[str, list[tuple[str, float]]] = {}
+
+    def _app_view(app_info: dict) -> dict:
+        return {
+            "appKeyId": app_info.get("appKeyId", ""),
+            "deviceName": app_info.get("deviceName", ""),
+            "scopes": list(app_info.get("scopes") or []),
+            "createdAt": app_info.get("createdAt", ""),
+            "revoked": bool(app_info.get("revoked")),
+            "revokedAt": app_info.get("revokedAt"),
+            "revokedReason": app_info.get("revokedReason"),
+        }
+
+    def _apps_response() -> dict:
+        return {"apps": [_app_view(app) for app in pairing.list_apps()]}
+
+    def _auth_error(code: str, message: str, status_code: int = 401) -> JSONResponse:
+        return JSONResponse({"error": {"code": code, "message": message}},
+                            status_code=status_code)
+
+    def _clean_challenges() -> None:
+        now = time.monotonic()
+        for key, entries in list(http_challenges.items()):
+            fresh = [entry for entry in entries if entry[1] >= now]
+            if fresh:
+                http_challenges[key] = fresh
+            else:
+                http_challenges.pop(key, None)
 
     def _local_only(request: Request) -> bool:
         host = request.client.host if request.client else ""
@@ -391,11 +423,101 @@ def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
             await _release_color(session_id)
         return {"ok": True}
 
+    @app.post("/auth/challenge")
+    async def auth_challenge(request: Request):
+        body = await _read_json_object(request)
+        if body is None:
+            return JSONResponse({"error": {"code": "INVALID_PARAMS",
+                                             "message": "JSON object required"}}, status_code=400)
+        app_key_id = str(body.get("appKeyId", "")).strip()
+        if not app_key_id:
+            return JSONResponse({"error": {"code": "INVALID_PARAMS",
+                                             "message": "appKeyId required"}}, status_code=400)
+        app = pairing.get_app(app_key_id)
+        if not app or app.get("revoked"):
+            return _auth_error("UNAUTHORIZED", "app key is not paired or was revoked")
+        _clean_challenges()
+        challenge = secrets.token_hex(16)
+        entries = http_challenges.setdefault(app_key_id, [])
+        entries.append((challenge, time.monotonic() + AUTH_CHALLENGE_TTL_S))
+        # Bound in-flight challenges per app; normal clients need one at a time.
+        if len(entries) > 8:
+            del entries[:-8]
+        return {"challenge": challenge, "expiresIn": AUTH_CHALLENGE_TTL_S}
+
+    @app.post("/auth/token")
+    async def auth_token(request: Request):
+        body = await _read_json_object(request)
+        if body is None:
+            return JSONResponse({"error": {"code": "INVALID_PARAMS",
+                                             "message": "JSON object required"}}, status_code=400)
+        app_key_id = str(body.get("appKeyId", "")).strip()
+        signature = str(body.get("signature", "")).strip()
+        if not app_key_id or not signature:
+            return JSONResponse({"error": {"code": "INVALID_PARAMS",
+                                             "message": "appKeyId and signature required"}},
+                                status_code=400)
+        app = pairing.get_app(app_key_id)
+        if not app or app.get("revoked"):
+            return _auth_error("UNAUTHORIZED", "app key is not paired or was revoked")
+        if not http_challenges.get(app_key_id):
+            return _auth_error("AUTH_CHALLENGE_REQUIRED",
+                               "request a fresh auth challenge first")
+        _clean_challenges()
+        candidates = http_challenges.get(app_key_id)
+        if not candidates:
+            return _auth_error("AUTH_CHALLENGE_EXPIRED", "auth challenge expired")
+        matched = None
+        for challenge, _expires in candidates:
+            if verify_app_signature(app, f"{app_key_id}:{challenge}", signature):
+                matched = challenge
+                break
+        if matched is None:
+            return _auth_error("INVALID_SIGNATURE", "invalid challenge signature")
+        remaining = [entry for entry in candidates if entry[0] != matched]
+        if remaining:
+            http_challenges[app_key_id] = remaining
+        else:
+            http_challenges.pop(app_key_id, None)
+        scopes = list(app.get("scopes") or [])
+        if "read" not in scopes:
+            return _auth_error("FORBIDDEN", "read scope required", 403)
+        if jwt_key is None:
+            return _auth_error("IDENTITY_UNAVAILABLE", "server identity unavailable", 503)
+        token, expires_ms = issue_token(jwt_key, app_key_id, scopes, ttl=jwt_ttl_s)
+        return {
+            "ok": True,
+            "token": token,
+            "expires_at": expires_ms,
+            "expires_in_ms": max(0, expires_ms - int(time.time() * 1000)),
+            "scopes": scopes,
+        }
+
+    @app.get("/api/pairing/apps")
+    async def api_pairing_apps():
+        # Bearer/read is enforced by the app-level HTTP middleware.
+        return _apps_response()
+
+    @app.delete("/api/pairing/apps/{app_key_id}")
+    async def api_pairing_revoke(app_key_id: str):
+        # Bearer/control is enforced by the app-level HTTP middleware so a
+        # paired handheld with control scope can manage the robot's trust list.
+        key_id = app_key_id.strip()
+        if not key_id:
+            return JSONResponse({"error": {"code": "INVALID_PARAMS",
+                                             "message": "appKeyId required"}}, status_code=400)
+        if not pairing.revoke(key_id, reason="revoked-by-app"):
+            return JSONResponse({"error": {"code": "PAIR_APP_NOT_FOUND",
+                                             "message": "app key not found"}},
+                                status_code=404)
+        app = pairing.get_app(key_id)
+        return {"ok": True, "app": _app_view(app) if app else None}
+
     @app.get("/pair/apps")
     async def pair_apps(request: Request):
         if not _local_only(request):
             return _pair_error(PairingError("LOCAL_ONLY", "app list is localhost-only"))
-        return {"apps": pairing.list_apps()}
+        return _apps_response()
 
     @app.post("/pair/revoke")
     async def pair_revoke(request: Request):
@@ -408,4 +530,4 @@ def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
         if not app_key_id:
             return JSONResponse({"error": {"code": "INVALID_PARAMS",
                                              "message": "appKeyId required"}}, status_code=400)
-        return {"ok": pairing.revoke(app_key_id)}
+        return {"ok": pairing.revoke(app_key_id, reason="revoked-by-admin")}

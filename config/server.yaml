@@ -174,9 +174,12 @@ pairing:
   # apps.json (0600); no answer/private key/full public key is written there.
   max_failures: 6
   block_seconds: 7200
-  # Single-owner: a successful new pairing revokes previous user app keys.
-  # Admin-scoped keys are preserved unless preserve_admin is false.
-  single_owner: true
+  # Multi-device trust list: false (default) keeps all previously paired app
+  # keys valid when another handheld pairs; existing paired devices can
+  # reconnect directly. Set true for legacy single-owner behavior where a new
+  # pairing revokes previous user app keys (admin-scoped keys are preserved
+  # unless preserve_admin is false).
+  single_owner: false
   preserve_admin: true
 
 # RP1 chest WS2812 light board (roboparty_leds / /dev/robopi-ws2812).

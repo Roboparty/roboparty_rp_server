@@ -40,6 +40,10 @@ board, `grpcio-tools` on the build host). The generated bindings under
 | GET | `/identity` | Minimal public handshake view: `server`, `protocolVersion`, `features`, `spkiSha256`, `tlsSpkiSha256`, `tlsEnabled` (no SN/keys/model) |
 | GET | `/public/about` | Unauthenticated limited robot about view (untrusted display data): `server`, `serverVersion`, `protocolVersion`, `features`, `model` |
 | GET | `/api/about` | Authenticated full about view (`read` token): identity/software SN, public key fingerprints, deb package versions (`roboparty-*` / `robopi-*` via `dpkg-query`), hardware status, optional firmware version and product profile |
+| GET | `/api/pairing/apps` | Authenticated paired-device trust list (`read` token): `appKeyId`, `deviceName`, `scopes`, `createdAt`, `revoked`, `revokedAt`, `revokedReason` |
+| DELETE | `/api/pairing/apps/{appKeyId}` | Revoke a paired app key (`control` token); revoked keys are rejected for HTTP/WS auth and reconnects |
+| POST | `/auth/challenge` | App-key HTTP auth: `{appKeyId}` → `{challenge, expiresIn}` for paired/unrevoked keys |
+| POST | `/auth/token` | App-key HTTP auth: `{appKeyId, signature}` over `<appKeyId>:<challenge>` → short-lived Bearer JWT |
 | GET | `/api/status` | Full hardware snapshot |
 | GET | `/sysinfo` | CPU / memory / load |
 | POST | `/debug/notice` | Emit one notice into the live broadcast; **404 unless `RP_DEBUG_API=1`** |
@@ -62,12 +66,21 @@ board, `grpcio-tools` on the build host). The generated bindings under
 - The pairing HTTP path is the only client-side TLS bootstrap (no pin exists
   yet); subsequent control/query connections pin the saved TLS SPKI and use the
   app-key challenge or Bearer auth. There is no pairing URI/QR entry point.
-- Default `pairing.single_owner: true`: a successful new pairing revokes old
-  user app keys (`replaced-by-new-pairing`); admin-scoped keys are preserved.
+- Default `pairing.single_owner: false`: multiple paired handheld keys coexist
+  and a new pairing keeps previous user app keys valid; previously paired
+  devices authenticate directly with the app-key challenge without pairing
+  again. Legacy `single_owner: true` still revokes old user keys
+  (`replaced-by-new-pairing`) while preserving admin-scoped keys unless
+  `preserve_admin: false`.
 - Registered keys live in `/etc/rp-server/auth/apps.json` (0600):
   `rp-server-pair list` / `rp-server-pair revoke <appKeyId>`.
-- `GET /pair/apps`, `POST /pair/revoke` are localhost-only; session start/
-  verify are LAN-facing and rate-limited.
+- Paired apps can authenticate over HTTPS via `POST /auth/challenge` +
+  `POST /auth/token` (signed challenge, same pinned TLS requirement) and then
+  use `GET /api/pairing/apps` / `DELETE /api/pairing/apps/{appKeyId}` to view
+  and revoke trusted devices; revoked keys are rejected on future HTTP/WS
+  authentication and live sessions are dropped.
+- `GET /pair/apps`, `POST /pair/revoke` remain localhost-only for the robot's
+  local operator CLI; session start/verify are LAN-facing and rate-limited.
 
 ### WSS / JSON gateway
 
@@ -96,9 +109,11 @@ board, `grpcio-tools` on the build host). The generated bindings under
 ### Shared access and control ownership
 
 - HTTP routes require `Authorization: Bearer <token>`: `read` for GET/HEAD and
-  `admin` for writes. `/health`, `/identity` and `/public/about` are public; pairing endpoints
-  retain their local-operator/one-time-code checks. Forwarded client addresses
-  are disabled in the bundled server entrypoint.
+  `admin` for writes (`control` for `/api/pairing/apps*` trust-list management).
+  `/health`, `/identity`, `/public/about` and the pairing/auth challenge routes
+  are public; pairing session endpoints keep their local-operator/one-time-code
+  checks and `/auth/token` requires a valid app-key signature. Forwarded client
+  addresses are disabled in the bundled server entrypoint.
 - `/ws` accepts the same Bearer header at connection time, and otherwise
   authenticates in-band over JSON text frames with the signed app-key challenge.
   A presented-but-invalid Bearer is still fatal: the server rejects the

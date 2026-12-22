@@ -214,3 +214,28 @@ def test_short_ttl_is_clamped(tmp_path, monkeypatch):
             result = authenticate(ws, private, key_id)
             assert result["ok"] is True
             assert 59_000 <= result["expires_in_ms"] <= 60_000
+
+
+def test_revoked_key_rejects_renewal_and_new_handshake(app):
+    owner, owner_id = pair(app)
+    other, other_id = pair(app)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws-json") as ws:
+            first = authenticate(ws, owner, owner_id)
+            assert first["ok"] is True
+            assert app.state.pairing.revoke(owner_id, reason="revoked-by-app") is True
+            ws.send_json({"type": "heartbeat", "token": first["token"]})
+            failed = recv(ws, "auth_result")
+            assert failed["ok"] is False
+            with pytest.raises(WebSocketDisconnect):
+                ws.receive_json()
+
+        with client.websocket_connect("/ws-json") as ws:
+            ws.send_json({"type": "auth_request", "device_id": owner_id,
+                          "timestamp": 0})
+            rejected = recv(ws, "auth_result")
+            assert rejected["ok"] is False
+
+        with client.websocket_connect("/ws-json") as ws:
+            still = authenticate(ws, other, other_id)
+            assert still["ok"] is True

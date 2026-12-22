@@ -62,9 +62,13 @@ def create_app(config: dict) -> FastAPI:
         public = {"/health", "/identity", "/public/about",
                   "/pair/session/start", "/pair/session/verify",
                   "/pair/session/replay", "/pair/session/cancel",
+                  "/auth/challenge", "/auth/token",
                   "/pair/apps", "/pair/revoke"}
         if path not in public:
-            required = "read" if request.method in ("GET", "HEAD") else "admin"
+            if path == "/api/pairing/apps" or path.startswith("/api/pairing/apps/"):
+                required = "read" if request.method in ("GET", "HEAD") else "control"
+            else:
+                required = "read" if request.method in ("GET", "HEAD") else "admin"
             try:
                 rt.access.verify(rt.access.bearer(request.headers.get("authorization")), required)
             except AuthError as exc:
@@ -182,7 +186,8 @@ def create_app(config: dict) -> FastAPI:
     pairing_routes.register(app, pairing=rt.pairing,
                             board_identity=rt.board_info.identity,
                             tls_cfg=rt.tls_cfg, tls_spki=rt.tls_spki,
-                            jwt_key=rt.jwt_key, software_sn_path=rt.software_sn_path,
+                            jwt_key=rt.jwt_key, jwt_ttl_s=rt.jwt_ttl_s,
+                            software_sn_path=rt.software_sn_path,
                             lamp=rt.leds, notices=rt.notices)
     tui_routes.register(app, tui=rt.tui)
     json_endpoint.register(app, access=rt.access, pairing=rt.pairing, jwt_key=rt.jwt_key,

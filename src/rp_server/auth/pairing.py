@@ -590,13 +590,18 @@ class PairingManager:
         with self._lock:
             return list(self._load_apps().values())
 
-    def revoke(self, app_key_id: str) -> bool:
+    def revoke(self, app_key_id: str, reason: str = "revoked-by-admin") -> bool:
+        key_id = str(app_key_id or "").strip()
         with self._lock:
             apps = self._load_apps()
-            app = apps.get(app_key_id)
+            app = apps.get(key_id)
             if app is None:
                 return False
+            if app.get("revoked"):
+                return True
             app["revoked"] = True
             app["revokedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            app["revokedReason"] = str(reason or "revoked-by-admin")[:80]
             self._save_apps(apps)
+            self._audit("pairing_revoked", key_id, reason=app["revokedReason"])
             return True

@@ -17,6 +17,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
+from rp_server.auth.app_auth import issue_token
+from rp_server.auth.device_key import load_or_create
 from rp_server.auth.pairing import PairingError, PairingManager
 from rp_server.auth.tls import ensure_self_signed
 from rp_server.drivers.leds import LedBackend
@@ -214,6 +216,25 @@ def test_single_owner_preserves_admin_key(tmp_path):
                                user_session["code"], 'user')
     assert manager.get_app(admin['appKeyId'])['revoked'] is False
     assert manager.get_app(user['appKeyId'])['revoked'] is False
+
+
+def test_default_multi_device_pairing_keeps_previous_user_keys(tmp_path):
+    manager = PairingManager(tmp_path / 'apps.json', now=lambda: 1000.0)
+    _, first_pub = app_keypair()
+    _, second_pub = app_keypair()
+    first_session = manager.start_session(first_pub, 'old-phone')
+    first = manager.submit_code(first_session["sessionId"], first_pub,
+                                first_session["code"], 'old-phone')
+    second_session = manager.start_session(second_pub, 'new-phone')
+    second = manager.submit_code(second_session["sessionId"], second_pub,
+                                 second_session["code"], 'new-phone')
+
+    assert first['replaced'] == []
+    assert second['replaced'] == []
+    assert manager.get_app(first['appKeyId'])['revoked'] is False
+    assert manager.get_app(second['appKeyId'])['revoked'] is False
+    assert {app['appKeyId'] for app in manager.list_apps()} == {
+        first['appKeyId'], second['appKeyId']}
 
 
 TUI_SCRIPT = """\
@@ -870,3 +891,105 @@ def test_first_connected_device_gets_ban_warning_once_across_restart(
                     if env.WhichOneof("body") == "notice":
                         seen_notice = True
             assert seen_notice is False
+
+
+def _pair_http(client, caplog, public, name):
+    started = client.post("/pair/session/start", json={
+        "appPublicKey": public, "deviceName": name, "method": "code"})
+    assert started.status_code == 200, started.text
+    code = re.findall(r"pairing code: (\d{6})", caplog.text)[-1]
+    verified = client.post("/pair/session/verify", json={
+        "sessionId": started.json()["sessionId"], "code": code,
+        "appPublicKey": public, "deviceName": name})
+    assert verified.status_code == 200, verified.text
+    return verified.json()
+
+
+def _http_auth_token(client, private, app_key_id):
+    challenge_response = client.post("/auth/challenge", json={"appKeyId": app_key_id})
+    assert challenge_response.status_code == 200, challenge_response.text
+    challenge = challenge_response.json()["challenge"]
+    signature = base64.b64encode(private.sign(
+        f"{app_key_id}:{challenge}".encode(), ec.ECDSA(hashes.SHA256()))).decode()
+    token_response = client.post("/auth/token", json={
+        "appKeyId": app_key_id, "signature": signature})
+    assert token_response.status_code == 200, token_response.text
+    return token_response.json()["token"]
+
+
+def test_multi_device_trust_list_http_auth_revoke_and_cli_consistency(
+        tmp_path, monkeypatch, caplog):
+    clock = [100.0]
+    caplog.set_level(logging.INFO, logger="rp_server.transport")
+    app = make_app(tmp_path, monkeypatch, clock=clock, ttl=120)
+    key_a, public_a = app_keypair()
+    key_b, public_b = app_keypair()
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        first = _pair_http(client, caplog, public_a, "phone-a")
+        second = _pair_http(client, caplog, public_b, "phone-b")
+        assert first["replaced"] == [] and second["replaced"] == []
+        assert app.state.pairing.get_app(first["appKeyId"])["revoked"] is False
+        assert app.state.pairing.get_app(second["appKeyId"])["revoked"] is False
+
+        # The trust list and revoke routes are not unauthenticated public APIs.
+        assert client.get("/api/pairing/apps").status_code == 401
+        assert client.delete(
+            f"/api/pairing/apps/{second['appKeyId']}").status_code == 401
+
+        # A previously paired device authenticates directly over HTTP with its
+        # app key challenge (no re-pairing) and sees every paired device.
+        token_a = _http_auth_token(client, key_a, first["appKeyId"])
+        headers_a = {"Authorization": "Bearer " + token_a}
+        listed = client.get("/api/pairing/apps", headers=headers_a)
+        assert listed.status_code == 200, listed.text
+        apps = listed.json()["apps"]
+        assert {entry["appKeyId"] for entry in apps} == {
+            first["appKeyId"], second["appKeyId"]}
+        assert all("publicKey" not in entry for entry in apps)
+        # Local operator CLI reads the same records and shape.
+        assert client.get("/pair/apps").json() == listed.json()
+
+        token_b = _http_auth_token(client, key_b, second["appKeyId"])
+        headers_b = {"Authorization": "Bearer " + token_b}
+        assert client.get("/api/about", headers=headers_b).status_code == 200
+
+        # Read-only tokens cannot revoke trust entries.
+        device_key = load_or_create(tmp_path / "key")
+        read_only, _ = issue_token(device_key, first["appKeyId"], ["read"], 900)
+        forbidden = client.delete(
+            f"/api/pairing/apps/{second['appKeyId']}",
+            headers={"Authorization": "Bearer " + read_only})
+        assert forbidden.status_code == 403
+
+        revoked = client.delete(
+            f"/api/pairing/apps/{second['appKeyId']}", headers=headers_a)
+        assert revoked.status_code == 200, revoked.text
+        assert revoked.json()["ok"] is True
+        assert revoked.json()["app"]["revoked"] is True
+        assert revoked.json()["app"]["revokedReason"] == "revoked-by-app"
+        assert client.get("/pair/apps").json() == client.get(
+            "/api/pairing/apps", headers=headers_a).json()
+        listed_after = client.get("/api/pairing/apps", headers=headers_a).json()["apps"]
+        states = {entry["appKeyId"]: entry["revoked"] for entry in listed_after}
+        assert states == {first["appKeyId"]: False, second["appKeyId"]: True}
+        # Local revoke stays compatible and idempotent.
+        assert client.post("/pair/revoke", json={
+            "appKeyId": second["appKeyId"]}).json()["ok"] is True
+
+        # The revoked key's existing token, new HTTP challenge and WS
+        # challenge auth are all rejected; the remaining key stays valid.
+        assert client.get("/api/about", headers=headers_b).status_code == 401
+        denied_challenge = client.post(
+            "/auth/challenge", json={"appKeyId": second["appKeyId"]})
+        assert denied_challenge.status_code == 401
+        with client.websocket_connect("/ws-json") as ws:
+            ws.send_json({"type": "auth_request", "device_id": second["appKeyId"]})
+            failed = _ws_recv_json(ws, "auth_result")
+            assert failed["ok"] is False
+        assert client.get("/api/about", headers=headers_a).status_code == 200
+        # Unpaired key can still only reach the handshake, never read state.
+        with client.websocket_connect("/ws-json") as ws:
+            ws.send_json({"type": "auth_request", "device_id": "not-paired"})
+            failed = _ws_recv_json(ws, "auth_result")
+            assert failed["ok"] is False
+        assert client.get("/api/about", headers={"Authorization": "Bearer bogus"}).status_code == 401

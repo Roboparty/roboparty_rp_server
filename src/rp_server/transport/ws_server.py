@@ -47,6 +47,8 @@ def create_app(config: dict) -> FastAPI:
     app.state.tui = rt.tui
     app.state.notices = rt.notices
     app.state.status = rt.status
+    app.state.skills = rt.skills
+    app.state.ros_bridge = rt.bridge
     app.state.route = rt.route
     app.state.board_about = rt.board_about
     control_cfg = config.get("control", {}) or {}
@@ -111,6 +113,7 @@ def create_app(config: dict) -> FastAPI:
         else:
             logger.info("required hardware ready: %s", ", ".join(rt.required_hardware))
         await rt.telemetry.start()
+        await rt.bridge.start()
         await rt.route.start()
         auto_policy = str(config.get("robot", {}).get("auto_start_policy", "") or "").strip()
         # Once per boot only: a service restart (Restart=always) or a crash
@@ -153,6 +156,7 @@ def create_app(config: dict) -> FastAPI:
         if task is not None:
             task.cancel()
         await rt.route.stop()
+        await rt.bridge.stop()
         try:
             await rt.lease.stop()
         except Exception as exc:
@@ -207,6 +211,6 @@ def create_app(config: dict) -> FastAPI:
     proto_endpoint.register(app, access=rt.access, pairing=rt.pairing, jwt_key=rt.jwt_key,
                             jwt_ttl_s=rt.jwt_ttl_s, telemetry=rt.telemetry,
                             sessions=sessions, hardware_ready=hardware_ready,
-                            notices=rt.notices, status=rt.status)
+                            notices=rt.notices, status=rt.status, skills=rt.skills)
 
     return app

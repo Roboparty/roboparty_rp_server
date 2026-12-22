@@ -14,6 +14,7 @@ PROTOCOL_FEATURES = (
     "control-lock-v2",
     "control-takeover-v1",
     "token-renew-v2",
+    "skill-direct-v1",
 )
 
 # Importing the generated package installs its directory on sys.path so the

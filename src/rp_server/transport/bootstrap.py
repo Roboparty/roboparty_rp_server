@@ -46,7 +46,9 @@ from ..monitors.segment import SegmentRecorder
 from ..protocol.control_lease import ControlLease
 from ..protocol.handler import CommandHandler
 from ..protocol.notices import NoticeLog
+from ..protocol.skills import SkillCatalogService
 from ..protocol.status import StatusService
+from ..ros_bridge_client import RosBridgeClient, bridge_socket_path
 from ..route import RouteArbiter
 from ..state import AppState
 from .board_about import BoardAbout
@@ -97,6 +99,8 @@ class Runtime:
     can_joy_srv: Any
     notices: Any
     status: Any
+    skills: Any
+    bridge: Any
     route: Any
     state_dir: Any
 
@@ -138,6 +142,13 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         state_dir = Path.cwd()
     notices = NoticeLog(path=state_dir / "events.json")
     status = StatusService(notices=notices)
+    skills = SkillCatalogService()
+    skill_cfg = config.get("skill", {}) or {}
+    bridge = RosBridgeClient(
+        bridge_socket_path(config),
+        on_catalog=skills.update_catalog,
+        reconnect_delay=float(skill_cfg.get("reconnect_delay_s", 1.0)),
+    )
 
     # --- drivers ---
     imu_source = config.get("telemetry", {}).get("imu_source", "ros")
@@ -317,6 +328,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
     telemetry = TelemetryMonitor(imu, bms, motors, config, mock=False, recorder=segment_recorder)
     notices.attach(telemetry.broadcast)
     status.attach(telemetry.broadcast)
+    skills.attach(telemetry.broadcast)
     route = RouteArbiter(status=status, notice_log=notices, lease=lease,
                          config=config.get("route", {}))
 
@@ -411,6 +423,8 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         can_joy_srv=can_joy_srv,
         notices=notices,
         status=status,
+        skills=skills,
+        bridge=bridge,
         route=route,
         state_dir=state_dir,
     )

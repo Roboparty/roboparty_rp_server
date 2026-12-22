@@ -77,8 +77,10 @@ board, `grpcio-tools` on the build host). The generated bindings under
 - Paired apps can authenticate over HTTPS via `POST /auth/challenge` +
   `POST /auth/token` (signed challenge, same pinned TLS requirement) and then
   use `GET /api/pairing/apps` / `DELETE /api/pairing/apps/{appKeyId}` to view
-  and revoke trusted devices; revoked keys are rejected on future HTTP/WS
-  authentication and live sessions are dropped.
+  and revoke trusted devices; revoked keys are rejected for future HTTP/WS
+  authentication, in-band token renewal and subsequent session token checks.
+  Already-established WebSocket connections are not proactively disconnected at
+  revoke time.
 - `GET /pair/apps`, `POST /pair/revoke` remain localhost-only for the robot's
   local operator CLI; session start/verify are LAN-facing and rate-limited.
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -48,7 +49,17 @@ def create_app(config: dict) -> FastAPI:
     app.state.status = rt.status
     app.state.route = rt.route
     app.state.board_about = rt.board_about
-    sessions = ControlSessions(handler=rt.handler, lease=rt.lease, access=rt.access)
+    control_cfg = config.get("control", {}) or {}
+    try:
+        takeover_timeout_s = float(control_cfg.get("takeover_timeout_s", 15.0))
+    except (TypeError, ValueError):
+        takeover_timeout_s = 15.0
+    if takeover_timeout_s <= 0:
+        takeover_timeout_s = 15.0
+    sessions = ControlSessions(
+        handler=rt.handler, lease=rt.lease, access=rt.access,
+        pairing=rt.pairing, takeover_timeout_s=takeover_timeout_s,
+        now=control_cfg.get("takeover_clock") or time.monotonic)
 
     def hardware_ready() -> bool:
         rt.hardware_status["imu"] = rt.imu.ready
@@ -188,7 +199,7 @@ def create_app(config: dict) -> FastAPI:
                             tls_cfg=rt.tls_cfg, tls_spki=rt.tls_spki,
                             jwt_key=rt.jwt_key, jwt_ttl_s=rt.jwt_ttl_s,
                             software_sn_path=rt.software_sn_path,
-                            lamp=rt.leds, notices=rt.notices)
+                            lamp=rt.leds, notices=rt.notices, lease=rt.lease)
     tui_routes.register(app, tui=rt.tui)
     json_endpoint.register(app, access=rt.access, pairing=rt.pairing, jwt_key=rt.jwt_key,
                            jwt_ttl_s=rt.jwt_ttl_s, telemetry=rt.telemetry,

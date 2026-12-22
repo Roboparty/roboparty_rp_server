@@ -26,6 +26,9 @@ auth:
 control:
   lease_ttl_s: 3.0
   input_timeout_s: 0.5    # Heartbeats do not renew control-frame freshness.
+  # Seconds the current control owner has to confirm/reject a takeover request
+  # from another paired handheld before it expires.
+  takeover_timeout_s: 15.0
 
 robot:
   # ROS 2 package name uses underscores (roboparty_inference). {policy} is

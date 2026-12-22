@@ -132,7 +132,34 @@ board, `grpcio-tools` on the build host). The generated bindings under
   local permissions are rechecked during sessions.
 - After authentication, send text JSON `{"type":"lease.acquire"}`. Both WS
   endpoints reply `{"type":"lease","status":"acquired","ttl_ms":3000,
-  "input_timeout_ms":500}`. A competing session receives `CONTROL_BUSY`.
+  "input_timeout_ms":500}`. Only one session can hold the lease at a time;
+  unpaired/revoked keys cannot authenticate or acquire it.
+- When another paired session already holds control, its `lease.acquire`
+  receives a structured error:
+  `{"type":"error","code":"CONTROL_BUSY","reason":"CONTROL_BUSY_BY_OTHER",
+  "message":"...","owner":{"appKeyId","deviceName"},
+  "takeover":{"request_id","status":"pending","expires_in_ms"}}`.
+  The server sends the current owner a JSON text takeover request:
+  `{"type":"takeover_request","request_id","from_app_key_id",
+  "from_device_name","expires_in_ms","message"}`. Only that owning connection
+  may answer `{"type":"takeover_response","request_id","accept":true|false}`
+  (other sessions get `TAKEOVER_NOT_ALLOWED`; missing/expired/forged ids get
+  `TAKEOVER_REQUEST_INVALID`). The requester receives
+  `{"type":"takeover_result","request_id","status","message"}` with status
+  `accepted` (owner confirmed; owner's lease was released normally without
+  stopping inference or clearing a latched software stop, so the next
+  `lease.acquire` succeeds), `rejected` (owner keeps control), `expired`
+  (`control.takeover_timeout_s`, default 15 s), `released` (owner manually
+  released/disconnected/timed out before confirmation, so no confirmation is
+  needed), `superseded`, or `cancelled` (requester went away). The owner also
+  receives a `takeover_result` acknowledgement for `accepted`/`rejected`.
+- While a session holds an active control lease (including fresh/heartbeat TTL
+  before timeout), `POST /pair/session/start` rejects new code **and** color
+  pairing requests with HTTP 409
+  `{"error":{"code":"PAIR_BUSY_CONTROLLING","message":"..."}}`; no pairing
+  session is created, no code is printed and the LED board is not touched.
+  After the owner releases, disconnects, or its lease expires, pairing works
+  again. A rejected pairing attempt still counts toward HTTP rate limiting.
 - Send `{"type":"heartbeat"}` to renew ownership TTL. Control/joystick/button
   frames must independently stay fresh once input starts. Heartbeats alone do
   not keep stale input active. Use `{"type":"lease.release"}` to release.

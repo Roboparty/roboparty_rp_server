@@ -47,7 +47,8 @@ TERMINAL_SESSION_ERRORS = {
 
 
 def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
-             jwt_ttl_s: int = 900, software_sn_path: Path, lamp=None, notices=None):
+             jwt_ttl_s: int = 900, software_sn_path: Path, lamp=None, notices=None,
+             lease=None):
     pair_attempts: dict[str, list] = {}
     color_timers: dict[str, asyncio.Task] = {}
     color_state: dict = {"active": None}
@@ -87,7 +88,7 @@ def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
     def _pair_error(exc: PairingError) -> JSONResponse:
         status = {"LOCAL_ONLY": 403, "PAIR_CODE_LOCKED": 429,
                   "PAIR_COLOR_LOCKED": 429, "PAIR_BLOCKED": 429,
-                  "PAIR_SESSION_ACTIVE": 409,
+                  "PAIR_SESSION_ACTIVE": 409, "PAIR_BUSY_CONTROLLING": 409,
                   "PAIR_SESSION_MISMATCH": 403,
                   "PAIR_CODE_INVALID": 400, "PAIR_CODE_EXPIRED": 400,
                   "PAIR_COLOR_INVALID": 400,
@@ -256,6 +257,14 @@ def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
             return JSONResponse({"error": {"code": "INVALID_PARAMS",
                                              "message": "appPublicKey required"}}, status_code=400)
         method = str(body.get("method", "code") or "code").strip().lower()
+        # A handheld that currently holds/controls the robot must cancel
+        # control or disconnect before anyone may start a new pairing session.
+        # Check before creating a session or touching the LED board.
+        if lease is not None and await lease.owner_session() is not None:
+            return _pair_error(PairingError(
+                "PAIR_BUSY_CONTROLLING",
+                "robot is being controlled by another handheld; "
+                "cancel control or disconnect on that handheld before pairing"))
         if method == "color" and (lamp is None or not lamp.available):
             return _pair_error(PairingError(
                 "PAIR_METHOD_UNSUPPORTED",

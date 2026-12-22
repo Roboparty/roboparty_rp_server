@@ -12,6 +12,7 @@ PROTOCOL_FEATURES = (
     "policy-ready-v2",
     "stop-receipt-v2",
     "control-lock-v2",
+    "control-takeover-v1",
     "token-renew-v2",
 )
 

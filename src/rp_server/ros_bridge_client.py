@@ -4,10 +4,10 @@
 """rp_server client for the rp-ros-bridge Unix socket JSON line channel.
 
 rp_server stays ROS-free: it connects to the sidecar's local Unix socket and
-consumes newline-delimited JSON notifications (catalog now; state/events and
-RPC replies are layered on the same channel later). A missing or restarted
-bridge is retried in the background; on reconnect the bridge replays its latest
-cached catalog immediately.
+consumes newline-delimited JSON notifications (catalog and robot status now;
+events and RPC replies are layered on the same channel later). A missing or
+restarted bridge is retried in the background; on reconnect the bridge replays
+its latest cached snapshots immediately.
 """
 
 from __future__ import annotations
@@ -31,10 +31,11 @@ def bridge_socket_path(config: dict | None = None) -> str:
 
 
 class RosBridgeClient:
-    def __init__(self, path: str | None = None, *, on_catalog=None, on_message=None,
-                 reconnect_delay: float = 1.0):
+    def __init__(self, path: str | None = None, *, on_catalog=None, on_status=None,
+                 on_message=None, reconnect_delay: float = 1.0):
         self.path = path or bridge_socket_path()
         self._on_catalog = on_catalog
+        self._on_status = on_status
         self._on_message = on_message
         self._reconnect_delay = max(0.05, float(reconnect_delay))
         self._task: asyncio.Task | None = None
@@ -131,6 +132,12 @@ class RosBridgeClient:
             entries = message.get("entries")
             if isinstance(entries, list) and self._on_catalog is not None:
                 result = self._on_catalog(entries)
+                if inspect.isawaitable(result):
+                    await result
+            return
+        if message.get("type") == "status":
+            if self._on_status is not None:
+                result = self._on_status(message)
                 if inspect.isawaitable(result):
                     await result
             return

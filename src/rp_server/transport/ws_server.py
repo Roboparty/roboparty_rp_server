@@ -48,6 +48,7 @@ def create_app(config: dict) -> FastAPI:
     app.state.notices = rt.notices
     app.state.status = rt.status
     app.state.skills = rt.skills
+    app.state.skill_state = rt.skill_state
     app.state.ros_bridge = rt.bridge
     app.state.route = rt.route
     app.state.board_about = rt.board_about
@@ -211,6 +212,7 @@ def create_app(config: dict) -> FastAPI:
     proto_endpoint.register(app, access=rt.access, pairing=rt.pairing, jwt_key=rt.jwt_key,
                             jwt_ttl_s=rt.jwt_ttl_s, telemetry=rt.telemetry,
                             sessions=sessions, hardware_ready=hardware_ready,
-                            notices=rt.notices, status=rt.status, skills=rt.skills)
+                            notices=rt.notices, status=rt.status, skills=rt.skills,
+                            skill_state=rt.skill_state)
 
     return app

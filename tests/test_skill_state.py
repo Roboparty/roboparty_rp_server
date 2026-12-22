@@ -1,0 +1,321 @@
+# SPDX-License-Identifier: GPL-3.0
+# Copyright (C) 2026 RoboParty
+
+"""SkillState projection, 5 Hz snapshot pushes and bridge status delivery."""
+
+import asyncio
+import base64
+import json
+from types import SimpleNamespace
+
+import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi.testclient import TestClient
+
+from rp_server.auth.device_key import load_or_create
+from rp_server.protocol.codec import Envelope
+from rp_server.protocol.skill_state import SkillStateService
+from rp_server.protocol.skills import SkillCatalogService
+from rp_server.ros_bridge import UnixLineBridge, encode_catalog, encode_status
+from rp_server.ros_bridge_client import RosBridgeClient
+from rp_server.transport.ws_server import create_app
+
+TTL_S = 5
+
+
+def _raw_status(**overrides):
+    payload = {
+        "type": "status",
+        "timestamp_ms": 123_456,
+        "state": "inference",
+        "resetting": True,
+        "active_policy": "default",
+        "active_entry": "wave/motion/wave",
+        "selected_entry": "dance0/motion/dance0",
+        "switch_pending": True,
+        "playback_progress": 0.42,
+        "executable_entries": [
+            "wave/motion/wave",
+            "default/latent/foo",
+            "dance0/motion/dance0",
+            "wave/motion/wave",
+        ],
+        "can_return": True,
+    }
+    payload.update(overrides)
+    return payload
+
+
+async def _catalog():
+    catalog = SkillCatalogService()
+    await catalog.update_catalog([
+        {"id": "wave/motion/wave", "kind": "motion"},
+        {"id": "dance0/motion/dance0", "kind": "motion"},
+        {"id": "default/latent/foo", "kind": "latent"},
+        {"id": "default/live", "kind": "live"},
+    ])
+    return catalog
+
+
+def test_skill_state_service_filters_to_allowed_motion_and_passes_robot_values():
+    async def run():
+        catalog = await _catalog()
+        broadcasts = []
+
+        async def broadcast(env):
+            broadcasts.append(env)
+
+        service = SkillStateService(catalog=catalog, broadcast=broadcast,
+                                    clock=lambda: 42.5)
+        assert service.last_received_at is None
+        assert service.stale is False
+
+        changed = await service.update_status(_raw_status())
+        assert changed is True
+        assert service.last_received_at == 42.5
+        state = broadcasts[-1].skill_state
+        assert state.timestamp_ms == 123_456
+        assert state.state == "inference"
+        assert state.resetting is True
+        assert state.selected_skill == "dance0/motion/dance0"
+        assert state.active_skill == "wave/motion/wave"
+        assert state.switch_pending is True
+        assert state.playback_progress == pytest.approx(0.42)
+        assert list(state.executable_skills) == [
+            "wave/motion/wave", "dance0/motion/dance0"
+        ]
+        assert state.can_return is True
+        assert state.stale is False
+
+        # The same heartbeat snapshot is broadcast again (no deduplication).
+        await service.update_status(_raw_status(playback_progress=1.0))
+        assert len(broadcasts) == 2
+        assert broadcasts[-1].skill_state.playback_progress == pytest.approx(1.0)
+
+        # Internal entries never appear as selected/active.
+        await service.update_status(_raw_status(
+            selected_entry="default/latent/foo",
+            active_entry="default/live",
+            executable_entries=["default/interrupt", "default/return"],
+        ))
+        state = broadcasts[-1].skill_state
+        assert state.selected_skill == ""
+        assert state.active_skill == ""
+        assert state.executable_skills == []
+        assert state.playback_progress == pytest.approx(0.42)
+
+    asyncio.run(run())
+
+
+def test_skill_state_service_ignores_bad_payloads_and_defaults_to_empty():
+    service = SkillStateService(catalog=SimpleNamespace(allowed_ids=set()))
+    assert service.snapshot().skill_state.state == ""
+    assert service.snapshot().skill_state.active_skill == ""
+    assert service.snapshot().skill_state.playback_progress == 0.0
+    assert asyncio.run(service.update_status("bad")) is False
+    assert service.last_received_at is None
+
+
+@pytest.mark.asyncio
+async def test_ros_bridge_client_receives_status_and_replays_after_reconnect(tmp_path):
+    path = tmp_path / "bridge.sock"
+    status = encode_status(SimpleNamespace(
+        stamp=SimpleNamespace(sec=1, nanosec=0),
+        state="inference",
+        resetting=False,
+        active_policy="wave",
+        active_entry="wave/motion/wave",
+        selected_entry="wave/motion/wave",
+        switch_pending=False,
+        playback_progress=0.5,
+        executable_entries=["wave/motion/wave"],
+        can_return=True,
+    ))
+    server = UnixLineBridge(str(path))
+    server.publish(encode_catalog(SimpleNamespace(entries=[
+        SimpleNamespace(name="wave/motion/wave", kind="motion", policy="wave",
+                        shortcuts=[]),
+    ])), replay=True)
+    server.publish(status, replay=True)
+    server.start()
+    received = []
+
+    async def on_status(message):
+        received.append(message)
+
+    client = RosBridgeClient(str(path), on_status=on_status, reconnect_delay=0.05)
+    await client.start()
+    try:
+        async def wait_for_count(count, timeout=3.0):
+            deadline = asyncio.get_running_loop().time() + timeout
+            while len(received) < count:
+                remaining = deadline - asyncio.get_running_loop().time()
+                assert remaining > 0, f"timed out waiting for status #{count}"
+                await asyncio.sleep(0.02)
+
+        await wait_for_count(1)
+        assert received[0]["playback_progress"] == 0.5
+
+        server.stop()
+        second = UnixLineBridge(str(path))
+        heartbeat = encode_status(SimpleNamespace(
+            stamp=SimpleNamespace(sec=2, nanosec=0),
+            state="inference",
+            resetting=False,
+            active_policy="wave",
+            active_entry="wave/motion/wave",
+            selected_entry="wave/motion/wave",
+            switch_pending=False,
+            playback_progress=1.0,
+            executable_entries=["wave/motion/wave"],
+            can_return=True,
+        ))
+        second.publish(heartbeat, replay=True)
+        second.start()
+        try:
+            await wait_for_count(2)
+            assert received[-1]["playback_progress"] == 1.0
+        finally:
+            second.stop()
+    finally:
+        await client.stop()
+        server.stop()
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch):
+    monkeypatch.delenv("RP_SERVICE_TOKEN", raising=False)
+    monkeypatch.delenv("RP_DEVICE_KEY", raising=False)
+    monkeypatch.delenv("RP_JWT_TTL", raising=False)
+    monkeypatch.setattr("rp_server.transport.ws_server.MIN_JWT_TTL_S", 0)
+    result = create_app({
+        "server": {"mock": True},
+        "transports": {},
+        "tui": {"enabled": False},
+        "auth": {"token_ttl_s": TTL_S},
+        "skill": {
+            "bridge_socket": str(tmp_path / "missing-bridge.sock"),
+            "reconnect_delay_s": 0.05,
+        },
+        "identity": {"device_key": str(tmp_path / "key"),
+                     "apps_path": str(tmp_path / "apps.json")},
+    })
+    result.state.test_key = load_or_create(tmp_path / "key")
+    return result
+
+
+def pair(app, scopes=("read",)):
+    private = ec.generate_private_key(ec.SECP256R1())
+    der = private.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    pairing = app.state.pairing
+    entry = pairing.register(pairing.generate_code()["code"],
+                             base64.b64encode(der).decode())
+    apps = pairing._load_apps()
+    apps[entry["appKeyId"]]["scopes"] = list(scopes)
+    pairing._save_apps(apps)
+    return private, entry["appKeyId"]
+
+
+def sign(private, message):
+    return base64.b64encode(
+        private.sign(message.encode(), ec.ECDSA(hashes.SHA256()))).decode()
+
+
+def recv(ws, kind):
+    for _ in range(400):
+        message = ws.receive()
+        if message["type"] == "websocket.close":
+            raise AssertionError("socket closed")
+        if message.get("text") is None:
+            continue
+        payload = json.loads(message["text"])
+        if payload.get("type") == kind:
+            return payload
+    raise AssertionError(f"no {kind!r} message received")
+
+
+def recv_body(ws, body):
+    for _ in range(400):
+        message = ws.receive()
+        if message["type"] == "websocket.close":
+            raise AssertionError("socket closed")
+        raw = message.get("bytes")
+        if raw is None:
+            continue
+        env = Envelope()
+        env.ParseFromString(raw)
+        if env.WhichOneof("body") == body:
+            return env
+    raise AssertionError(f"no {body!r} envelope received")
+
+
+def authenticate(ws, private, key_id):
+    ws.send_json({"type": "auth_request", "device_id": key_id, "timestamp": 0})
+    challenge = recv(ws, "challenge")["challenge_code"]
+    ws.send_json({"type": "challenge_response", "device_id": key_id,
+                  "signature": sign(private, f"{key_id}:{challenge}")})
+    return recv(ws, "auth_result")
+
+
+def test_ws_sends_filtered_skill_state_on_connect_and_each_update(app):
+    private, key_id = pair(app)
+    with TestClient(app) as client:
+        client.portal.call(app.state.skills.update_catalog, [
+            {"id": "wave/motion/wave", "kind": "motion"},
+            {"id": "dance0/motion/dance0", "kind": "motion"},
+            {"id": "default/latent/foo", "kind": "latent"},
+        ])
+        client.portal.call(app.state.skill_state.update_status, _raw_status())
+        with client.websocket_connect(
+                "/ws", subprotocols=["roboparty.v2.proto"]) as ws:
+            authenticate(ws, private, key_id)
+            recv_body(ws, "conn")
+            recv_body(ws, "skill_catalog")
+            initial = recv_body(ws, "skill_state").skill_state
+            assert initial.timestamp_ms == 123_456
+            assert initial.state == "inference"
+            assert initial.resetting is True
+            assert initial.selected_skill == "dance0/motion/dance0"
+            assert initial.active_skill == "wave/motion/wave"
+            assert initial.switch_pending is True
+            assert initial.playback_progress == pytest.approx(0.42)
+            assert list(initial.executable_skills) == [
+                "wave/motion/wave", "dance0/motion/dance0"
+            ]
+            assert initial.can_return is True
+            assert initial.stale is False
+
+            client.portal.call(
+                app.state.skill_state.update_status,
+                _raw_status(playback_progress=1.0),
+            )
+            updated = recv_body(ws, "skill_state").skill_state
+            assert updated.playback_progress == pytest.approx(1.0)
+            assert updated.active_skill == "wave/motion/wave"
+
+            # Internal entries disappear even when the robot reports them.
+            client.portal.call(
+                app.state.skill_state.update_status,
+                _raw_status(selected_entry="default/latent/foo",
+                            active_entry="default/live",
+                            executable_entries=["default/latent/foo"]),
+            )
+            filtered = recv_body(ws, "skill_state").skill_state
+            assert filtered.selected_skill == ""
+            assert filtered.active_skill == ""
+            assert list(filtered.executable_skills) == []
+
+
+def test_ws_idle_client_gets_empty_skill_state_snapshot(app):
+    private, key_id = pair(app)
+    with TestClient(app) as client, client.websocket_connect(
+            "/ws", subprotocols=["roboparty.v2.proto"]) as ws:
+        authenticate(ws, private, key_id)
+        recv_body(ws, "conn")
+        state = recv_body(ws, "skill_state").skill_state
+        assert state.timestamp_ms == 0
+        assert state.active_skill == ""
+        assert state.executable_skills == []
+        assert state.stale is False

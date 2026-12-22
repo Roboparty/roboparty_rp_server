@@ -49,7 +49,8 @@ async def send_text_error(ws, code: str, message: str) -> bool:
 
 
 def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions,
-             hardware_ready, notices=None, status=None, skills=None):
+             hardware_ready, notices=None, status=None, skills=None,
+             skill_state=None):
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket):
         subprotocols = ws.scope.get("subprotocols") or []
@@ -132,6 +133,10 @@ def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions,
                 # Same truth-first rule as status: a reconnecting pad gets the
                 # current filtered motion catalog even if nothing changes later.
                 await ws.send_bytes(CODEC.encode(skills.snapshot()))
+            if skill_state is not None:
+                # Latest filtered robot snapshot; later 5 Hz updates arrive via
+                # the telemetry broadcast queue.
+                await ws.send_bytes(CODEC.encode(skill_state.snapshot()))
             if notices is not None:
                 # One-shot notices (e.g. the pair-ban history warning) go to
                 # the next authenticated connection once, as a fresh banner.

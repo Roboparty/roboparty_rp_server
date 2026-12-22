@@ -14,6 +14,7 @@ from rp_server.ros_bridge import (
     attach_node,
     encode_catalog,
     encode_imu,
+    encode_status,
 )
 
 
@@ -67,6 +68,60 @@ def test_catalog_encoding_preserves_raw_entries_and_kinds():
     ]
 
 
+def _status(**overrides):
+    values = dict(
+        stamp=SimpleNamespace(sec=123, nanosec=456_000_000),
+        state="inference",
+        resetting=False,
+        active_policy="wave",
+        active_entry="wave/motion/wave",
+        selected_entry="dance0/motion/dance0",
+        switch_pending=True,
+        playback_progress=0.5,
+        executable_entries=["wave/motion/wave", "dance0/motion/dance0"],
+        can_return=True,
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_status_encoding_forwards_raw_snapshot_and_timestamp():
+    payload = encode_status(_status(playback_progress=1.0))
+    assert payload == {
+        "type": "status",
+        "timestamp_ms": 123_456,
+        "state": "inference",
+        "resetting": False,
+        "active_policy": "wave",
+        "active_entry": "wave/motion/wave",
+        "selected_entry": "dance0/motion/dance0",
+        "switch_pending": True,
+        "playback_progress": 1.0,
+        "executable_entries": ["wave/motion/wave", "dance0/motion/dance0"],
+        "can_return": True,
+    }
+
+
+def test_unix_bridge_replays_latest_status_alongside_catalog(tmp_path):
+    path = tmp_path / "bridge.sock"
+    first = encode_status(_status(playback_progress=0.0))
+    bridge = UnixLineBridge(str(path))
+    bridge.publish(first, replay=True)
+    bridge.start()
+    try:
+        with _connect(path) as client:
+            assert _recv_json(client) == first
+            # Heartbeat and change messages are both forwarded, while replay
+            # keeps only the newest snapshot.
+            second = encode_status(_status(playback_progress=1.0))
+            bridge.publish(second, replay=True)
+            assert _recv_json(client) == second
+        with _connect(path) as client:
+            assert _recv_json(client) == second
+    finally:
+        bridge.stop()
+
+
 def test_unix_bridge_replays_latest_catalog_and_survives_reconnect(tmp_path):
     path = tmp_path / "bridge.sock"
     bridge = UnixLineBridge(str(path))
@@ -117,7 +172,7 @@ def test_unix_bridge_line_protocol_and_invalid_input(tmp_path):
         bridge.stop()
 
 
-def test_attach_node_wires_catalog_and_imu_with_injected_types_and_qos():
+def test_attach_node_wires_catalog_status_and_imu_with_injected_types_and_qos():
     class FakeNode:
         def __init__(self):
             self.subscriptions = []
@@ -130,13 +185,15 @@ def test_attach_node_wires_catalog_and_imu_with_injected_types_and_qos():
                              bridge.published.append((msg, replay)))
     sent_imu = []
     controller = BridgeController(bridge, send_imu=sent_imu.append)
-    catalog_type, imu_type = object(), object()
-    catalog_qos, imu_qos = object(), object()
-    attach_node(node, controller, catalog_type=catalog_type, imu_type=imu_type,
-                catalog_qos=catalog_qos, imu_qos=imu_qos)
+    catalog_type, status_type, imu_type = object(), object(), object()
+    catalog_qos, status_qos, imu_qos = object(), object(), object()
+    attach_node(node, controller, catalog_type=catalog_type, status_type=status_type,
+                imu_type=imu_type, catalog_qos=catalog_qos,
+                status_qos=status_qos, imu_qos=imu_qos)
 
     assert [(item[0], item[1], item[3]) for item in node.subscriptions] == [
         (catalog_type, "/policy_catalog", catalog_qos),
+        (status_type, "/robot_status", status_qos),
         (imu_type, "/imu", imu_qos),
     ]
 
@@ -145,7 +202,13 @@ def test_attach_node_wires_catalog_and_imu_with_injected_types_and_qos():
     assert bridge.published[0][1] is True
     assert bridge.published[0][0]["entries"][0]["id"] == "wave/motion/wave"
 
-    imu_cb = node.subscriptions[1][2]
+    status_cb = node.subscriptions[1][2]
+    status_cb(_status(playback_progress=0.25))
+    assert bridge.published[1][1] is True
+    assert bridge.published[1][0]["type"] == "status"
+    assert bridge.published[1][0]["playback_progress"] == 0.25
+
+    imu_cb = node.subscriptions[2][2]
     msg = SimpleNamespace(
         orientation=SimpleNamespace(x=0, y=0, z=0.6, w=0.8),
         angular_velocity=SimpleNamespace(x=-1, y=0, z=2),

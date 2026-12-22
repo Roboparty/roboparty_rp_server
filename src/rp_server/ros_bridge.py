@@ -5,9 +5,10 @@
 
 Runs inside the ROS environment via ``rp-ros-bridge.service``. rp_server stays
 ROS-free and talks to this process through a local Unix domain socket carrying
-newline-delimited JSON messages. The bridge keeps the latest catalog snapshot
-and replays it to every new/reconnected client, so a restarted rp_server
-recovers the catalog without restarting the robot or the inference node.
+newline-delimited JSON messages. The bridge keeps the latest catalog and robot
+status snapshots and replays them to every new/reconnected client, so a
+restarted rp_server recovers them without restarting the robot or the inference
+node.
 """
 
 import json
@@ -26,6 +27,7 @@ logger = logging.getLogger("rp_server.ros_bridge")
 IMU_ADDRESS = ("127.0.0.1", int(os.environ.get("RP_IMU_UDP_PORT", "9124")))
 IMU_SENDER = "ros:/imu"
 CATALOG_TOPIC = "/policy_catalog"
+STATUS_TOPIC = "/robot_status"
 IMU_TOPIC = "/imu"
 MAX_LINE_BYTES = 1 << 20
 
@@ -50,6 +52,36 @@ def encode_catalog(msg) -> dict:
             "shortcuts": [str(item) for item in (getattr(entry, "shortcuts", None) or [])],
         })
     return {"type": "catalog", "entries": entries}
+
+
+def encode_status(msg) -> dict:
+    """Normalize a ROS RobotStatus message into the bridge JSON shape.
+
+    The bridge forwards the raw robot snapshot; skill filtering happens in
+    rp_server. Every message is published (5 Hz heartbeat + changes), while
+    only the newest one is kept as the replay snapshot.
+    """
+    stamp = getattr(msg, "stamp", None)
+    sec = int(getattr(stamp, "sec", 0) or 0)
+    nanosec = int(getattr(stamp, "nanosec", 0) or 0)
+    try:
+        progress = float(getattr(msg, "playback_progress", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        progress = 0.0
+    entries = getattr(msg, "executable_entries", None) or []
+    return {
+        "type": "status",
+        "timestamp_ms": sec * 1000 + nanosec // 1_000_000,
+        "state": str(getattr(msg, "state", "") or ""),
+        "resetting": bool(getattr(msg, "resetting", False)),
+        "active_policy": str(getattr(msg, "active_policy", "") or ""),
+        "active_entry": str(getattr(msg, "active_entry", "") or ""),
+        "selected_entry": str(getattr(msg, "selected_entry", "") or ""),
+        "switch_pending": bool(getattr(msg, "switch_pending", False)),
+        "playback_progress": progress,
+        "executable_entries": [str(item) for item in entries],
+        "can_return": bool(getattr(msg, "can_return", False)),
+    }
 
 
 class UnixLineBridge:
@@ -302,16 +334,21 @@ class BridgeController:
     def on_catalog(self, msg):
         self.bridge.publish(encode_catalog(msg), replay=True)
 
+    def on_status(self, msg):
+        self.bridge.publish(encode_status(msg), replay=True)
+
     def on_imu(self, msg):
         if self._send_imu is not None:
             self._send_imu(encode_imu(msg))
 
 
-def attach_node(node, controller: BridgeController, *, catalog_type, imu_type,
-                catalog_qos, imu_qos):
+def attach_node(node, controller: BridgeController, *, catalog_type, status_type,
+                imu_type, catalog_qos, status_qos, imu_qos):
     """Wire ROS subscriptions on ``node``; types/QoS are injected for tests."""
     node.create_subscription(catalog_type, CATALOG_TOPIC, controller.on_catalog,
                              catalog_qos)
+    node.create_subscription(status_type, STATUS_TOPIC, controller.on_status,
+                             status_qos)
     node.create_subscription(imu_type, IMU_TOPIC, controller.on_imu, imu_qos)
 
 
@@ -319,7 +356,7 @@ def main():
     import rclpy
     from rclpy.executors import ExternalShutdownException
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-    from roboparty_inference.msg import PolicyCatalog
+    from roboparty_inference.msg import PolicyCatalog, RobotStatus
     from sensor_msgs.msg import Imu
 
     rclpy.init()
@@ -341,8 +378,15 @@ def main():
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
-        attach_node(node, controller, catalog_type=PolicyCatalog, imu_type=Imu,
-                    catalog_qos=catalog_qos, imu_qos=imu_qos)
+        status_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        attach_node(node, controller, catalog_type=PolicyCatalog,
+                    status_type=RobotStatus, imu_type=Imu,
+                    catalog_qos=catalog_qos, status_qos=status_qos,
+                    imu_qos=imu_qos)
         try:
             rclpy.spin(node)
         except (ExternalShutdownException, KeyboardInterrupt):

@@ -1,5 +1,5 @@
 [Unit]
-Description=RoboParty ROS bridge (/imu over UDP, skill catalog over Unix socket)
+Description=RoboParty ROS bridge (/imu over UDP, skill catalog/status over Unix socket)
 ConditionPathExistsGlob=/opt/ros/*/setup.bash
 After=rp-server.service
 StartLimitIntervalSec=0

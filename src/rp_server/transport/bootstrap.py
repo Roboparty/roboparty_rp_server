@@ -46,6 +46,7 @@ from ..monitors.segment import SegmentRecorder
 from ..protocol.control_lease import ControlLease
 from ..protocol.handler import CommandHandler
 from ..protocol.notices import NoticeLog
+from ..protocol.skill_state import SkillStateService
 from ..protocol.skills import SkillCatalogService
 from ..protocol.status import StatusService
 from ..ros_bridge_client import RosBridgeClient, bridge_socket_path
@@ -100,6 +101,7 @@ class Runtime:
     notices: Any
     status: Any
     skills: Any
+    skill_state: Any
     bridge: Any
     route: Any
     state_dir: Any
@@ -144,9 +146,12 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
     status = StatusService(notices=notices)
     skills = SkillCatalogService()
     skill_cfg = config.get("skill", {}) or {}
+    skill_state = SkillStateService(catalog=skills,
+                                    clock=skill_cfg.get("clock") or time.monotonic)
     bridge = RosBridgeClient(
         bridge_socket_path(config),
         on_catalog=skills.update_catalog,
+        on_status=skill_state.update_status,
         reconnect_delay=float(skill_cfg.get("reconnect_delay_s", 1.0)),
     )
 
@@ -329,6 +334,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
     notices.attach(telemetry.broadcast)
     status.attach(telemetry.broadcast)
     skills.attach(telemetry.broadcast)
+    skill_state.attach(telemetry.broadcast)
     route = RouteArbiter(status=status, notice_log=notices, lease=lease,
                          config=config.get("route", {}))
 
@@ -424,6 +430,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         notices=notices,
         status=status,
         skills=skills,
+        skill_state=skill_state,
         bridge=bridge,
         route=route,
         state_dir=state_dir,

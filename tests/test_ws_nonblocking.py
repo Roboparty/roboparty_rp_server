@@ -499,6 +499,21 @@ def test_software_stop_latches_synchronously_then_sends_ack(app):
 
         # Latch is already active while process termination is still blocked.
         assert client.portal.call(lambda: app.state.control.stopped) is True
+        # Stage 2 ("received") is sent immediately while process stop is blocked.
+        received = recv_body(ws, "stop_ack").stop_ack
+        assert received.request_id == "s1"
+        assert received.status == "received"
+        assert received.received is True
+        assert received.confirmed is False
+
+        sync = Envelope()
+        sync.state_sync.request_id = "sync-stop"
+        ws.send_bytes(sync.SerializeToString())
+        sync_status = recv_body(ws, "status").status
+        fields = {f.key: f.value for f in sync_status.fields}
+        assert fields["control_stop_latched"] == "1"
+        recv_body(ws, "skill_state")
+
         ws.send_bytes(control_frame(0.5).SerializeToString())
         assert recv(ws, "error")["code"] == "CONTROL_STOPPED"
         joy.send.assert_not_called()
@@ -516,6 +531,8 @@ def test_software_stop_latches_synchronously_then_sends_ack(app):
         assert ack.stop_ack.request_id == "s1"
         assert ack.stop_ack.status == "stopped"
         assert ack.stop_ack.software_stopped is True
+        assert ack.stop_ack.received is True
+        assert ack.stop_ack.received_at_ms > 0
 
         clear = Envelope()
         clear.stop.status = "clear"
@@ -524,6 +541,11 @@ def test_software_stop_latches_synchronously_then_sends_ack(app):
         cleared = recv_body(ws, "stop_ack")
         assert cleared.stop_ack.request_id == "s2"
         assert cleared.stop_ack.status == "cleared"
+        ws.send_bytes(sync.SerializeToString())
+        cleared_status = recv_body(ws, "status").status
+        cleared_fields = {f.key: f.value for f in cleared_status.fields}
+        assert cleared_fields["control_stop_latched"] == "0"
+        recv_body(ws, "skill_state")
         acquire(ws)
 
 
@@ -583,3 +605,88 @@ def test_disconnect_cancels_blocked_background_policy_start(app):
             authenticate(ws2, private2, key2)
             recv_body(ws2, "conn")
             heartbeat(ws2)
+
+
+def test_ws_pad_timeout_stops_forwarding_without_fake_neutral_frame(app):
+    joy = app.state.rp.handler.joy
+    joy.stop_forwarding = Mock()
+    clock = [100.0]
+    app.state.control.now = lambda: clock[0]
+    private, key_id = pair(app)
+    with TestClient(app) as client, connect(client) as ws:
+        authenticate(ws, private, key_id)
+        recv_body(ws, "conn")
+        acquire(ws)
+        ws.send_bytes(control_frame(0.5).SerializeToString())
+        collected = []
+        heartbeat(ws, collected)
+        assert joy.send.call_count == 1
+        joy.stop_forwarding.assert_not_called()
+
+        # No fresh pad input: lease expires, forwarding stops, no reset/fake frame.
+        clock[0] += 5.0
+        time.sleep(0.15)
+        expired = recv(ws, "lease")
+        assert expired["status"] == "expired"
+        assert joy.stop_forwarding.call_count >= 1
+        joy.reset.assert_not_called()
+        assert joy.send.call_count == 1
+
+        # Old owner frame is rejected and not forwarded.
+        ws.send_bytes(control_frame(0.25).SerializeToString())
+        assert recv(ws, "error")["code"] == "LEASE_REQUIRED"
+        assert joy.send.call_count == 1
+
+
+def test_ws_release_stops_forwarding_without_stop_or_disable(app):
+    joy = app.state.rp.handler.joy
+    joy.stop_forwarding = Mock()
+    policy = use_policy(app, BlockingPolicy(running=True))
+    private, key_id = pair(app)
+    with TestClient(app) as client, connect(client) as ws:
+        authenticate(ws, private, key_id)
+        recv_body(ws, "conn")
+        acquire(ws)
+        ws.send_bytes(control_frame(0.4).SerializeToString())
+        heartbeat(ws)
+        assert joy.send.call_count == 1
+        ws.send_json({"type": "lease.release"})
+        released = recv(ws, "lease")
+        assert released["status"] == "released"
+        assert released["reason"] == "manual_release"
+        assert joy.stop_forwarding.call_count >= 1
+        joy.reset.assert_not_called()
+        joy.send.assert_called_once()
+        assert policy.stop_calls == 0
+        # Control is gone but session/telemetry stays; re-acquire works.
+        ws.send_bytes(control_frame(0.4).SerializeToString())
+        assert recv(ws, "error")["code"] == "LEASE_REQUIRED"
+        acquire(ws)
+
+
+def test_software_stop_failure_reports_failed_and_protect_failed(app):
+    class StopFailPolicy(BlockingPolicy):
+        async def stop(self) -> bool:
+            self.stop_calls += 1
+            return False
+
+    policy = use_policy(app, StopFailPolicy(running=True))
+    private, key_id = pair(app)
+    with TestClient(app) as client, connect(client) as ws:
+        authenticate(ws, private, key_id)
+        recv_body(ws, "conn")
+        acquire(ws)
+        stop = Envelope()
+        stop.stop.status = "request"
+        stop.stop.request_id = "fail1"
+        ws.send_bytes(stop.SerializeToString())
+        received = recv_body(ws, "stop_ack").stop_ack
+        assert received.status == "received"
+        failed = recv_body(ws, "stop_ack").stop_ack
+        assert failed.status == "failed"
+        assert failed.confirmed is False
+        assert failed.received is True
+        state = client.portal.call(lambda: app.state.skill_state.snapshot()).skill_state
+        # Stop failure is a real protection failure; not faked as disabled.
+        assert state.protect_state == "protect_failed"
+        assert state.state == ""

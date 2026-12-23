@@ -39,12 +39,14 @@ class ControlSessions:
     def __init__(self, *, handler, lease, access, pairing=None,
                  skill_service=None,
                  takeover_timeout_s: float = TAKEOVER_TIMEOUT_S,
-                 now=time.monotonic):
+                 now=time.monotonic, resync=None, protect_state=None):
         self._handler = handler
         self._lease = lease
         self._access = access
         self._pairing = pairing
         self._skill_service = skill_service
+        self._resync = resync
+        self._protect_state = protect_state
         self._takeover_timeout_s = float(takeover_timeout_s)
         self._now = now
         self._holders: set = set()
@@ -355,11 +357,15 @@ class ControlSessions:
             session, env, lambda: self._access.verify(token, scope),
             suppress=None)
 
-    def _stop_ack_envelope(self, request_id: str) -> Envelope:
+    def _stop_ack_envelope(self, request_id: str,
+                           received_at_ms: int = 0) -> Envelope:
         response = Envelope()
         response.header.timestamp_ms = now_ms()
         response.stop_ack.request_id = request_id
         response.stop_ack.confirmed_at_ms = now_ms()
+        if received_at_ms:
+            response.stop_ack.received = True
+            response.stop_ack.received_at_ms = received_at_ms
         # rp_server can confirm the software stop only. Motor power-off and
         # a physical E-stop are separate states; report them as unknown
         # until a verified source exists.
@@ -367,12 +373,33 @@ class ControlSessions:
         response.stop_ack.estop_state = "unknown"
         return response
 
-    async def _slow_stop_request(self, request_id: str) -> list:
-        response = self._stop_ack_envelope(request_id)
+    def _received_stop_ack(self, request_id: str, received_at_ms: int) -> Envelope:
+        response = self._stop_ack_envelope(request_id, received_at_ms)
+        response.stop_ack.status = "received"
+        response.stop_ack.received = True
+        response.stop_ack.received_at_ms = received_at_ms
+        response.stop_ack.confirmed = False
+        response.stop_ack.software_stopped = False
+        response.stop_ack.reason = "stop request received; software stop in progress"
+        return response
+
+    async def _mark_protect_state(self, state: str) -> None:
+        callback = self._protect_state
+        if callback is None:
+            return
         try:
-            # Re-assert the latch in queue order (a queued clear that arrived
-            # before this stop must not leave the final state un-latched).
-            self._lease.latch_stop()
+            result = callback(state)
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception as exc:
+            logger.warning("protect state update failed: %s", exc)
+
+    async def _slow_stop_request(self, request_id: str,
+                                 received_at_ms: int = 0) -> list:
+        response = self._stop_ack_envelope(request_id, received_at_ms)
+        try:
+            # The latch was already asserted synchronously in dispatch(); this
+            # background task only waits for the real policy stop process.
             await self._lease.stop()
             response.stop_ack.status = "stopped"
             response.stop_ack.state = auth_pb2.StopAck.STATE_STOPPED
@@ -386,6 +413,9 @@ class ControlSessions:
             response.stop_ack.confirmed = False
             response.stop_ack.software_stopped = False
             response.stop_ack.reason = str(exc)
+            await self._mark_protect_state("protect_failed")
+        response.header.timestamp_ms = now_ms()
+        response.stop_ack.confirmed_at_ms = now_ms()
         return [response]
 
     async def _slow_stop_clear(self, request_id: str) -> list:
@@ -411,6 +441,7 @@ class ControlSessions:
                         "reason": "process exited and stop confirmed",
                         "timestamp": now_ms()}
                 except ControlError as exc:
+                    await self._mark_protect_state("protect_failed")
                     payload = {
                         "type": "stop", "status": "failed",
                         "request_id": request_id, "state": "FAIL",
@@ -480,6 +511,12 @@ class ControlSessions:
             return self._spawn_envelopes(
                 session, body, lambda: self._slow_policy_stop(env),
                 lock=self._policy_lock)
+        if body == "state_sync":
+            self._access.verify(token, "read")
+            if self._resync is None:
+                return []
+            responses = await self._resync(session)
+            return list(responses or [])
         if body == "stop":
             request_id = env.stop.request_id or secrets.token_hex(8)
             if env.stop.status == "clear":
@@ -489,9 +526,14 @@ class ControlSessions:
                     lock=self._policy_lock)
             self._lease.latch_stop()
             self._holders.discard(session)
+            received_at = now_ms()
+            # Stage 2 ("received") must be observable before the slow policy
+            # stop finishes; the final ack is sent when the process tree exits.
+            await self.send_envelopes(
+                session, [self._received_stop_ack(request_id, received_at)])
             return self._spawn_envelopes(
                 session, body,
-                lambda: self._slow_stop_request(request_id),
+                lambda: self._slow_stop_request(request_id, received_at),
                 lock=self._policy_lock)
         if body == "reset":
             return self._spawn_envelopes(
@@ -638,6 +680,12 @@ class ControlSessions:
             self._access.verify(token, "control")
             self._lease.latch_stop()
             self._holders.discard(session)
+            await self._send_json(session, {
+                "type": "stop", "status": "received",
+                "request_id": request_id, "state": "RECEIVED",
+                "received": True, "confirmed": False,
+                "reason": "stop request received; software stop in progress",
+                "timestamp": now_ms()})
             self._spawn(session,
                         self._slow_json_stop_request(session, request_id))
         elif status == "clear":

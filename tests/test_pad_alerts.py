@@ -232,3 +232,36 @@ def test_once_notice_survives_restart_and_is_delivered_once(tmp_path):
         await after.emit("NORMAL", text="ok")
         assert [item.notice.code for item in after.tail(0)] == ["NORMAL"]
     asyncio.run(run())
+
+
+def test_status_extra_fields_provider_exposes_stop_latch_truth():
+    async def run():
+        status = StatusService(notices=NoticeLog())
+        latch = {"stopped": False, "fault": False}
+        status.set_extra_fields_provider(lambda: {
+            "control_stop_latched": "1" if latch["stopped"] else "0",
+            "control_stop_fault": "1" if latch["fault"] else "0",
+        })
+        fields = {f.key: f.value for f in status.snapshot().status.fields}
+        assert fields["control_stop_latched"] == "0"
+        assert fields["control_stop_fault"] == "0"
+        latch["stopped"] = True
+        fields = {f.key: f.value for f in status.snapshot().status.fields}
+        assert fields["control_stop_latched"] == "1"
+        latch["fault"] = True
+        fields = {f.key: f.value for f in status.snapshot().status.fields}
+        assert fields["control_stop_fault"] == "1"
+    asyncio.run(run())
+
+
+def test_status_extra_fields_failure_does_not_break_snapshot():
+    async def run():
+        status = StatusService(notices=NoticeLog())
+
+        def boom():
+            raise RuntimeError("boom")
+
+        status.set_extra_fields_provider(boom)
+        env = status.snapshot()
+        assert env.status.route == status_pb2.ROUTE_STATE_IDLE
+    asyncio.run(run())

@@ -62,10 +62,12 @@ class SkillStateService:
         self._has_status = False
         self._last_received: Optional[float] = None
         self._stale_timeout_s = max(0.05, float(stale_timeout_s))
-        self._stale = False
-        self._stale_source = "none"
+        # No snapshot yet is not "good": report stale/missing truthfully.
+        self._stale = True
+        self._stale_source = "auto"
         self._bridge_down = False
         self._started_at = self._clock()
+        self._protect_state = ""
 
     def attach(self, broadcast) -> None:
         self._broadcast = broadcast
@@ -90,6 +92,51 @@ class SkillStateService:
     def last_received_at(self) -> Optional[float]:
         """Clock reading of the latest robot snapshot; None before any status."""
         return self._last_received
+
+    @property
+    def missing(self) -> bool:
+        return not self._has_status
+
+    @property
+    def protect_state(self) -> str:
+        return self._protect_state
+
+    async def set_protect_state(self, state: str) -> bool:
+        normalized = str(state or "").strip().lower()
+        if normalized not in ("", "protecting", "disabled", "protect_failed", "unknown"):
+            logger.warning("ignoring invalid protect_state=%r", state)
+            return False
+        if normalized == self._protect_state:
+            return False
+        self._protect_state = normalized
+        await self._broadcast_current()
+        return True
+
+    async def on_robot_event(self, raw: dict) -> bool:
+        """Track robot error-protection fallback from real /robot_events.
+
+        Only protection-class robot error codes (motor offline/fault, joint
+        limit, fall, internal error) start the protecting state; fresh robot
+        status then resolves it to disabled or keeps waiting. The server never
+        invents a disabled state from a stop request alone.
+        """
+        if not isinstance(raw, dict):
+            return False
+        try:
+            code = int(raw.get("code") or 0)
+        except (TypeError, ValueError):
+            code = 0
+        outcome = str(raw.get("outcome") or "").lower()
+        protection_codes = {10, 11, 12, 13, 14, 99}
+        if code not in protection_codes:
+            return False
+        if outcome and outcome not in ("failed", "timeout", "succeeded"):
+            if outcome == "cancelled":
+                return False
+        state = str(raw.get("state") or "").strip().lower()
+        if state == "disabled":
+            return await self.set_protect_state("disabled")
+        return await self.set_protect_state("protecting")
 
     async def _broadcast_current(self) -> None:
         if self._broadcast is None:
@@ -123,13 +170,12 @@ class SkillStateService:
         Returns True when the stale flag changed and a snapshot was broadcast.
         """
         now = self._clock()
-        if self._bridge_down:
+        if self._last_received is None or self._bridge_down:
+            # No live status heartbeat yet (or bridge down): replay/cached data
+            # is not fresh truth, so it must not be cleared by a timeout tick.
             expired = True
         else:
-            reference = (self._last_received
-                         if self._last_received is not None else self._started_at)
-            expired = reference is not None and (
-                now - reference >= self._stale_timeout_s)
+            expired = now - self._last_received >= self._stale_timeout_s
         if expired:
             if self._stale:
                 return False
@@ -172,6 +218,20 @@ class SkillStateService:
         except TypeError:
             return set()
 
+    def _available_policies(self) -> list[str]:
+        catalog = self._catalog
+        if catalog is None:
+            return []
+        policies = getattr(catalog, "policies", None)
+        if callable(policies):
+            policies = policies()
+        if not policies:
+            return []
+        try:
+            return [str(item) for item in policies if str(item or "").strip()]
+        except TypeError:
+            return []
+
     def _executable_entries(self, allowed: set[str]) -> list[str]:
         executable: list[str] = []
         seen: set[str] = set()
@@ -212,6 +272,10 @@ class SkillStateService:
         return self._filtered_entry("active_entry", self._allowed_ids())
 
     @property
+    def active_policy(self) -> str:
+        return str(self._raw.get("active_policy") or "")
+
+    @property
     def executable_skill_ids(self) -> list[str]:
         return self._executable_entries(self._allowed_ids())
 
@@ -232,7 +296,22 @@ class SkillStateService:
             executable_skills=self._executable_entries(allowed),
             can_return=_as_bool(raw.get("can_return", False)),
             stale=bool(self.stale),
+            active_policy=str(raw.get("active_policy") or ""),
+            available_policies=self._available_policies(),
+            missing=bool(self.missing),
+            protect_state=self._effective_protect_state(),
         )
+
+    def _effective_protect_state(self) -> str:
+        state = self._protect_state
+        if state == "protect_failed":
+            # An explicit stop/disable failure is a known protection failure;
+            # it must never be downgraded into "disabled" or hidden as normal.
+            return state
+        if self._stale or not self._has_status:
+            # Cannot confirm protecting/disabled outcome without fresh truth.
+            return "unknown" if state else ""
+        return state
 
     def snapshot(self) -> Envelope:
         env = Envelope()
@@ -253,6 +332,18 @@ class SkillStateService:
         replayed = bool(raw.get("replayed", False))
         self._raw = dict(raw)
         self._has_status = True
+        raw_state = str(raw.get("state") or "").strip().lower()
+        raw_protect = str(
+            raw.get("protect_state") or raw.get("protection_state") or ""
+        ).strip().lower()
+        if raw_protect in ("protecting", "disabled", "protect_failed", "unknown"):
+            self._protect_state = raw_protect
+        if self._protect_state in ("protecting", "protect_failed") and raw_state == "disabled":
+            self._protect_state = "disabled"
+        elif self._protect_state == "disabled" and raw_state in (
+            "enabled", "reset", "inference"
+        ):
+            self._protect_state = ""
         if not replayed:
             self._last_received = self._clock()
             self._bridge_down = False

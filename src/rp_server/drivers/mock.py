@@ -268,9 +268,12 @@ class MockJoyDriver:
         for name, state in (buttons or {}).items():
             self.buttons[name.lower()] = str(state).lower()
 
-    def reset(self) -> None:
+    def stop_forwarding(self) -> None:
         self.buttons.clear()
         self.axes.clear()
+
+    def reset(self) -> None:
+        self.stop_forwarding()
 
 
 class MockPolicyDriver:

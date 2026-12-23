@@ -213,3 +213,95 @@ def test_release_and_latch_stop_revoke_inflight_reset_without_restore():
         assert lease.owner is None
 
     asyncio.run(run())
+
+
+def test_no_pad_signal_stops_forwarding_without_fake_neutral_frame():
+    async def run():
+        clock = [10.0]
+        halted = []
+        lost = []
+        handler = SimpleNamespace(
+            joy=SimpleNamespace(
+                stop_forwarding=lambda: halted.append("halt"),
+                reset=Mock(),
+                send=Mock(),
+            ),
+            policy=SimpleNamespace(running=True, stop=AsyncMock()),
+            handle=AsyncMock(return_value=[]),
+        )
+        lease = ControlLease(
+            handler, now=lambda: clock[0],
+            signal_lost=lambda reason: lost.append(reason),
+        )
+        env = Envelope()
+        env.control.axes.add(axis=1, value=0.5)
+        await lease.acquire("pad")
+        await lease.dispatch("pad", env)
+        assert handler.handle.await_count == 1
+        assert halted == [] and lost == []
+
+        # Input freshness timeout drops ownership and stops forwarding; it
+        # never calls reset() (neutral fake frame) or policy.stop().
+        clock[0] += 0.6
+        await lease.expire()
+        assert lease.owner is None
+        assert halted == ["halt"]
+        assert lost == ["timeout"]
+        handler.joy.reset.assert_not_called()
+        handler.joy.send.assert_not_called()
+        handler.policy.stop.assert_not_awaited()
+
+        # A later frame from the old owner is rejected (not forwarded).
+        with pytest.raises(ControlError, match="lease.acquire"):
+            await lease.dispatch("pad", env)
+        assert handler.handle.await_count == 1
+
+        # Explicit release also stops forwarding without a fake neutral frame.
+        await lease.acquire("pad")
+        await lease.release("pad", "manual_release")
+        assert halted == ["halt", "halt"]
+        assert lost[-1] == "manual_release"
+        handler.joy.reset.assert_not_called()
+        handler.joy.send.assert_not_called()
+        handler.policy.stop.assert_not_awaited()
+
+        # Software stop latches and stops forwarding without sending fake zeros.
+        await lease.acquire("pad")
+        await lease.stop(latch=True)
+        assert all(item == "halt" for item in halted)
+        handler.joy.reset.assert_not_called()
+        handler.joy.send.assert_not_called()
+        assert "software-stop" in lost or "stop_latched" in lost
+    asyncio.run(run())
+
+
+def test_empty_control_frame_is_not_valid_input_and_does_not_refresh_freshness():
+    async def run():
+        clock = [20.0]
+        halted = []
+        handler = SimpleNamespace(
+            joy=SimpleNamespace(
+                stop_forwarding=lambda: halted.append("halt"),
+                reset=Mock(),
+            ),
+            policy=SimpleNamespace(running=True, stop=AsyncMock()),
+            handle=AsyncMock(return_value=[]),
+        )
+        lease = ControlLease(handler, now=lambda: clock[0])
+        await lease.acquire("pad")
+        valid = Envelope()
+        valid.control.axes.add(axis=1, value=0.5)
+        await lease.dispatch("pad", valid)
+        handler.handle.assert_awaited_once()
+        clock[0] += 0.4
+        empty = Envelope()
+        empty.control.SetInParent()
+        assert await lease.dispatch("pad", empty) == []
+        handler.handle.assert_awaited_once()
+        # Empty frame did not refresh last_input: freshness timeout still applies.
+        clock[0] += 0.2
+        await lease.expire()
+        assert lease.owner is None
+        assert halted == ["halt"]
+        handler.joy.reset.assert_not_called()
+    asyncio.run(run())

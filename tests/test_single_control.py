@@ -415,6 +415,7 @@ def test_takeover_does_not_bypass_software_stop_latch(tmp_path, monkeypatch):
             stop.stop.status = "request"
             stop.stop.request_id = "s1"
             ws_a.send_bytes(stop.SerializeToString())
+            assert recv_envelope(ws_a, "stop_ack").stop_ack.status == "received"
             assert recv_envelope(ws_a, "stop_ack").stop_ack.status == "stopped"
             ws_b.send_json({"type": "lease.acquire"})
             stopped = recv_json(ws_b, "error")

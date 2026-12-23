@@ -109,7 +109,7 @@ class JoyBridge(Node):
         self._lock = threading.Lock()
         self._ranges = {}
         self._evdev_stop = threading.Event()
-        self._publish()
+        # No initial neutral publish: /joy must only receive real source input.
         self._start_rx()
         self._evdev = threading.Thread(target=self._evdev_loop, name="joy-evdev",
                                        daemon=True)
@@ -134,8 +134,9 @@ class JoyBridge(Node):
         if route == self._route:
             return
         self._route = route
-        # The sources must not blend: start the new one from neutral.
-        self._zero()
+        # The sources must not blend: drop old source state without publishing
+        # a synthetic neutral frame.
+        self._zero(publish=False)
         self._stale = False
         self._last_rx = None
         self.get_logger().info(f"joy route -> {route}")
@@ -163,9 +164,11 @@ class JoyBridge(Node):
         self._stale = True
         if self._route != "app":
             return
+        # No pad control signal: stop forwarding to inference. Do not publish
+        # a neutral/default/stale-hold frame.
+        self._zero(publish=False)
         self.get_logger().warning(
-            f"no joy packets for {STALE_TIMEOUT_S * 1000:.0f} ms; publishing neutral")
-        self._zero()
+            f"no joy packets for {STALE_TIMEOUT_S * 1000:.0f} ms; stopped forwarding")
 
     def _evdev_loop(self):
         """Read the physical gamepad and publish only while it owns the route.
@@ -204,11 +207,10 @@ class JoyBridge(Node):
                     os.close(fd)
                 except OSError:
                     pass
-                # The gamepad vanished while it owned the route: publish
-                # neutral now instead of letting the last frame survive until
-                # the arbiter notices (~2 s later).
+                # The gamepad vanished while it owned the route: stop
+                # forwarding instead of publishing a fake neutral frame.
                 if self._route == "gamepad":
-                    self._zero()
+                    self._zero(publish=False)
 
     def _read_ranges(self, fd):
         ranges = {}
@@ -313,13 +315,14 @@ class JoyBridge(Node):
             if i is not None:
                 self._buttons[i] = 1 if str(value).lower() == "down" else 0
 
-    def _zero(self):
+    def _zero(self, publish: bool = True):
         with self._lock:
             self._axes = [0.0] * len(AXIS_ORDER)
             self._buttons = [0] * (len(BTN_ORDER) + EXTRA_BTNS)
             self._pad_axes = [0.0] * len(AXIS_ORDER)
             self._pad_buttons = [0] * (len(BTN_ORDER) + EXTRA_BTNS)
-        self._publish()
+        if publish:
+            self._publish()
 
     def _publish(self):
         with self._lock:

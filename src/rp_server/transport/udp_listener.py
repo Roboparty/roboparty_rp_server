@@ -155,9 +155,13 @@ class UDPJoyListener:
                         and session.state == SessionState.CONNECTED
                         and session.addr_key == self._joy_owner
                     ):
-                        joy.reset()
+                        halt = getattr(joy, "stop_forwarding", None)
+                        if callable(halt):
+                            halt()
+                        else:
+                            joy.reset()
                         self._joy_owner = None
-                        logger.info("会话超时，摇杆已归零: %s", session.addr_key)
+                        logger.info("会话超时，停止转发摇杆: %s", session.addr_key)
                 if expired_sessions or expired_auth:
                     logger.info("清理: 会话 %d 个, 认证 %d 个", len(expired_sessions), expired_auth)
             except asyncio.CancelledError:
@@ -289,7 +293,11 @@ class UDPJoyListener:
             self._stop_latched = True
             joy = getattr(self._handler, "joy", None)
             if joy is not None:
-                joy.reset()
+                halt = getattr(joy, "stop_forwarding", None)
+                if callable(halt):
+                    halt()
+                else:
+                    joy.reset()
             self._software_stop_task = asyncio.create_task(self._run_software_stop())
             logger.warning("software stop latched by %s", addr_key)
 

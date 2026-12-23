@@ -47,6 +47,7 @@ def test_skill_contract_field_numbers_and_shapes():
     assert env_fields["skill_state"].number == 48
     assert env_fields["skill_command_result"].number == 49
     assert env_fields["skill_event"].number == 50
+    assert env_fields["state_sync"].number == 25
     assert "skill-direct-v1" in PROTOCOL_FEATURES
 
     from roboparty.v1 import skill_pb2
@@ -55,7 +56,8 @@ def test_skill_contract_field_numbers_and_shapes():
     assert [f.name for f in skill_pb2.SkillState.DESCRIPTOR.fields] == [
         "timestamp_ms", "state", "resetting", "selected_skill", "active_skill",
         "switch_pending", "playback_progress", "executable_skills", "can_return",
-        "stale",
+        "stale", "active_policy", "available_policies",
+        "missing", "protect_state",
     ]
     assert [f.name for f in skill_pb2.SkillCommandResult.DESCRIPTOR.fields] == [
         "request_id", "skill_id", "operation", "accepted", "code", "message",
@@ -98,13 +100,13 @@ def test_catalog_service_filters_only_motion_and_broadcasts_on_change():
         service = SkillCatalogService(broadcast=broadcast)
         assert service.snapshot().skill_catalog.entries == []
         changed = await service.update_catalog([
-            {"id": "wave/motion/wave", "kind": "motion"},
-            {"id": "default/policy", "kind": "policy"},
-            {"id": "default/latent/x", "kind": "latent"},
-            {"id": "default/live", "kind": "live"},
-            {"id": "default/interrupt", "kind": "interrupt"},
-            {"id": "default/return", "kind": "return"},
-            {"id": "wave/motion/wave", "kind": "motion"},
+            {"id": "wave/motion/wave", "kind": "motion", "policy": "wave"},
+            {"id": "default/policy", "kind": "policy", "policy": "default"},
+            {"id": "default/latent/x", "kind": "latent", "policy": "default"},
+            {"id": "default/live", "kind": "live", "policy": "default"},
+            {"id": "default/interrupt", "kind": "interrupt", "policy": "default"},
+            {"id": "default/return", "kind": "return", "policy": "default"},
+            {"id": "wave/motion/wave", "kind": "motion", "policy": "wave"},
             {"id": "", "kind": "motion"},
             "bad",
         ])
@@ -115,10 +117,18 @@ def test_catalog_service_filters_only_motion_and_broadcasts_on_change():
         assert [(e.id, e.kind) for e in broadcasts[-1].skill_catalog.entries] == [
             ("wave/motion/wave", "motion")
         ]
+        assert service.policies == ["wave", "default"]
+        # Same entries with a new policy list still broadcasts and updates policies.
         assert await service.update_catalog([
-            {"id": "wave/motion/wave", "kind": "motion"},
+            {"id": "wave/motion/wave", "kind": "motion", "policy": "wave"},
+            {"id": "amp/live", "kind": "live", "policy": "amp"},
+        ]) is True
+        assert service.policies == ["wave", "amp"]
+        assert await service.update_catalog([
+            {"id": "wave/motion/wave", "kind": "motion", "policy": "wave"},
+            {"id": "amp/live", "kind": "live", "policy": "amp"},
         ]) is False
-        assert len(broadcasts) == 1
+        assert len(broadcasts) == 2
 
     asyncio.run(run())
 

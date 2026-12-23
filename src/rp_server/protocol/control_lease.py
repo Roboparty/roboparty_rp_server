@@ -18,7 +18,7 @@ class ControlError(RuntimeError):
 
 class ControlLease:
     def __init__(self, handler, ttl_s=3.0, input_timeout_s=0.5, now=time.monotonic,
-                 blocked=None):
+                 blocked=None, signal_lost=None):
         if not all(math.isfinite(v) and v > 0 for v in (ttl_s, input_timeout_s)):
             raise ValueError("control timeouts must be positive finite seconds")
         self.handler = handler
@@ -26,6 +26,10 @@ class ControlLease:
         self.input_timeout_s = input_timeout_s
         self.now = now
         self.blocked = blocked
+        # Structured hook reserved for a future "pad signal lost" event.
+        # rp_server currently stops forwarding; a robot motion node can later
+        # subscribe to this event when it supports one.
+        self.signal_lost = signal_lost
         self.owner = None
         self.deadline = 0.0
         self.last_input = None
@@ -53,15 +57,39 @@ class ControlLease:
             self._inflight = 0
         self.last_input = None
 
+    def _halt_pad_forwarding(self) -> None:
+        """Stop forwarding pad input without publishing a neutral/default frame."""
+        joy = getattr(self.handler, "joy", None)
+        if joy is None:
+            return
+        halt = getattr(joy, "stop_forwarding", None)
+        if callable(halt):
+            halt()
+        else:  # test doubles / legacy drivers without stop_forwarding
+            reset = getattr(joy, "reset", None)
+            if callable(reset):
+                reset()
+
+    def _notify_signal_lost(self, reason: str) -> None:
+        callback = self.signal_lost
+        if callback is None:
+            return
+        try:
+            callback(reason)
+        except Exception as exc:
+            logger.warning("pad signal-lost hook failed: %s", exc)
+
     def latch_stop(self) -> None:
         """Latch a software stop synchronously on the receive path.
 
-        The process exit and input neutralisation run in a background task;
-        this only makes subsequent acquire/control requests fail immediately.
+        The process exit runs in a background task; this only makes subsequent
+        acquire/control requests fail immediately and stops pad forwarding.
         """
         with self._lock:
             self.stopped = True
             self._clear_owner_locked()
+            self._halt_pad_forwarding()
+        self._notify_signal_lost("stop_latched")
 
     async def _perform_stop_serialized(self):
         try:
@@ -84,13 +112,11 @@ class ControlLease:
     async def _perform_stop(self, reason):
         with self._lock:
             self._clear_owner_locked()
+            self._halt_pad_forwarding()
         # Keep ownership unavailable until stopping has finished, including failures.
         logger.info("control released: reason=%s", reason, extra={"event_type": "lease"})
+        self._notify_signal_lost(reason)
         errors = []
-        try:
-            self.handler.joy.reset()
-        except Exception as exc:
-            errors.append(exc)
         try:
             if self.handler.policy.running:
                 stopped = await self.handler.policy.stop()
@@ -107,16 +133,21 @@ class ControlLease:
             raise ControlError("STOP_FAILED", "software stop failed; operator recovery required")
 
     def _drop_owner_locked(self, reason):
-        """Drop ownership and neutralise input, but keep inference running."""
+        """Drop ownership and stop forwarding pad input; keep inference running.
+
+        Never sends a neutral/default frame: with no pad signal rp_server simply
+        stops forwarding to the inference node.
+        """
         if self.owner is None:
             return None
         owner = self.owner
         self._clear_owner_locked()
         try:
-            self.handler.joy.reset()
+            self._halt_pad_forwarding()
         except Exception as exc:
-            logger.warning("joy reset on release failed: %s", exc)
+            logger.warning("joy stop_forwarding on release failed: %s", exc)
         logger.info("control released: reason=%s", reason, extra={"event_type": "lease"})
+        self._notify_signal_lost(reason)
         return owner
 
     def _expire_locked(self):
@@ -205,8 +236,32 @@ class ControlLease:
                 logger.info("control stop cleared", extra={"event_type": "lease"})
                 return self.status("cleared")
 
+    @staticmethod
+    def _has_valid_input(env, body: str) -> bool:
+        if body == "control":
+            return bool(env.control.axes) or bool(env.control.buttons)
+        if body == "joystick":
+            return True
+        if body == "button":
+            return True
+        return True
+
     async def dispatch(self, session, env, authorize=None, suppress=None):
         body = env.WhichOneof("body")
+        if body == "control" and not self._has_valid_input(env, body):
+            # Empty control frames are not pad input: do not forward and do not
+            # refresh input freshness. Lease TTL/heartbeat still applies.
+            with self._lock:
+                self._expire_locked()
+                if authorize:
+                    authorize()
+                if self.stopped:
+                    raise ControlError("CONTROL_STOPPED",
+                                       "software stop latched; send stop clear first")
+                if self.owner != session:
+                    raise ControlError("LEASE_REQUIRED", "explicit lease.acquire required")
+                self.deadline = self.now() + self.ttl_s
+            return []
         with self._lock:
             self._expire_locked()
             if authorize:

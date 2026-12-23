@@ -43,6 +43,8 @@ EXTRA_BTNS = 16
 # not reliably interrupt a blocked select() in another thread. A datagram
 # still wakes the thread immediately, so this costs no latency.
 RX_IDLE_TIMEOUT_S = 0.2
+# Bound one wake-up's drain so a continuously non-empty queue still publishes.
+DRAIN_LIMIT = 64
 # A dying rx thread is respawned, but no faster than this, and the caller is
 # told how many times it happened so a permanently broken socket is visible.
 RESTART_MIN_INTERVAL_S = 1.0
@@ -262,17 +264,20 @@ class JoyBridge(Node):
 
     def _drain(self):
         """Apply what is already queued; the newest frame wins."""
-        while not self._stop.is_set():
+        applied = 0
+        while not self._stop.is_set() and applied < DRAIN_LIMIT:
             try:
                 data = self._sock.recv(65535)
             except BlockingIOError:  # empty queue
-                return
+                break
             # Other errors are fatal: the watchdog restarts the thread.
             self._apply(data)
             self._last_rx = time.monotonic()
+            applied += 1
+        return applied
 
     def _rx_loop(self):
-        """Block on the socket; publish on arrival instead of every 20 ms."""
+        """Block on the socket; publish on arrival instead of waiting out a burst."""
         while not self._stop.is_set():
             try:
                 ready, _, _ = select.select(
@@ -281,7 +286,8 @@ class JoyBridge(Node):
                 return
             if not ready:
                 continue
-            self._drain()
+            if self._drain() == 0:
+                return
             self._stale = False
             if self._route == "app":
                 self._publish()

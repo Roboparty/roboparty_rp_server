@@ -145,6 +145,18 @@ def test_joystick_and_control():
     assert joy2.sends == 1  # 一帧只发布一次
 
 
+def test_empty_control_frame_does_not_publish():
+    joy = FakeJoy()
+    h = _handler(joy=joy)
+    frame = envelope_pb2.Envelope()
+    frame.control.axes.add(axis=commands_pb2.Axis.AXIS_LX, value=0.5)
+    assert _run(h, frame) == []
+    empty = envelope_pb2.Envelope()
+    empty.control.SetInParent()
+    assert _run(h, empty) == []
+    assert joy.sends == 1  # 空帧不刷新桥的存活，旧输入仍会被看门狗归零
+
+
 def test_joystick_deadzone_and_clamp():
     joy = FakeJoy()
     h = _handler(joy=joy)

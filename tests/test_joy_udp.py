@@ -50,7 +50,7 @@ def test_single_field_paths_publish_one_datagram_each():
     ]
 
 
-def test_empty_frame_still_publishes():
+def test_empty_frame_does_not_publish():
     driver = _driver()
     driver.send()
-    assert driver._sock.sent == [{"axes": {}, "buttons": {}}]
+    assert driver._sock.sent == []

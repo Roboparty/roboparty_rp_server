@@ -56,8 +56,11 @@ class UdpJoyDriver:
         """Merge one control frame and publish the whole state in one datagram.
 
         Clients resend every field each frame, so sending per field would put
-        ~16 identical datagrams on the wire per frame.
+        ~16 datagrams of the gradually updated state on the wire per frame.
+        Empty frames do not publish and must not keep stale input alive.
         """
+        if not axes and not buttons:
+            return
         for name, value in (axes or {}).items():
             self._set_axis(name, value)
         for name, state in (buttons or {}).items():

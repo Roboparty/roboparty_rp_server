@@ -153,7 +153,8 @@ class CommandHandler:
             name = button_name(event.button)
             if name:
                 buttons[name] = button_state_name(event.state)
-        self.joy.send(axes, buttons)
+        if axes or buttons:
+            self.joy.send(axes, buttons)
 
     async def _policy(self, env: Envelope) -> list[Envelope]:
         cmd = env.policy_command

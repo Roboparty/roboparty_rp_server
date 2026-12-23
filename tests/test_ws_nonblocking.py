@@ -204,7 +204,8 @@ def heartbeat(ws, collected=None):
     return recv(ws, "heartbeat", collected)
 
 
-def configure_skill_state(client, app):
+def configure_skill_state(client, app, *, active="", progress=0.0,
+                          can_return=False):
     client.portal.call(app.state.skills.update_catalog, CATALOG)
     app.state.skill_state.stale = False
     client.portal.call(app.state.skill_state.update_status, {
@@ -213,12 +214,12 @@ def configure_skill_state(client, app):
         "state": "inference",
         "resetting": False,
         "active_policy": "wave",
-        "active_entry": "",
+        "active_entry": active,
         "selected_entry": "wave/motion/wave",
         "switch_pending": False,
-        "playback_progress": 0.0,
+        "playback_progress": progress,
         "executable_entries": ["wave/motion/wave"],
-        "can_return": False,
+        "can_return": can_return,
     })
 
 
@@ -338,6 +339,39 @@ def test_policy_lifecycle_is_serialized_in_background(app):
         assert policy.max_active == 1
 
 
+def test_concurrent_policy_start_and_stop_are_serialized(app):
+    from roboparty.v1 import commands_pb2, responses_pb2
+
+    policy = use_policy(app, BlockingPolicy(running=True))
+    policy.block_stop = True
+    private, key_id = pair(app)
+    with TestClient(app) as client, connect(client) as ws:
+        authenticate(ws, private, key_id)
+        recv_body(ws, "conn")
+
+        ws.send_bytes(policy_command(
+            commands_pb2.PolicyCommand.ACTION_START, "one").SerializeToString())
+        assert policy.start_entered.wait(1.0)
+        ws.send_bytes(policy_command(
+            commands_pb2.PolicyCommand.ACTION_STOP).SerializeToString())
+
+        # Stop must wait for the in-flight start instead of interleaving.
+        assert not policy.stop_entered.wait(0.15)
+        assert policy.max_active == 1
+
+        policy.release_start.set()
+        started = recv_body(ws, "policy_response")
+        assert started.policy_response.name == "one"
+        assert started.policy_response.state == responses_pb2.PolicyResponse.STATE_RUNNING
+        assert policy.stop_entered.wait(1.0)
+        assert policy.max_active == 1
+
+        policy.release_stop.set()
+        stopped = recv_body(ws, "policy_response")
+        assert stopped.policy_response.state == responses_pb2.PolicyResponse.STATE_STOPPED
+        assert policy.max_active == 1
+
+
 def test_slow_skill_rpc_does_not_block_receive_loop(app):
     rpc_entered = threading.Event()
     rpc_release = threading.Event()
@@ -399,6 +433,54 @@ def test_slow_skill_rpc_does_not_block_receive_loop(app):
         assert result.skill_command_result.accepted is True
 
 
+def test_slow_skill_abort_does_not_block_receive_loop(app):
+    rpc_entered = threading.Event()
+    rpc_release = threading.Event()
+
+    async def slow_rpc(method, params=None, *, timeout_s=3.0):
+        rpc_entered.set()
+        while not rpc_release.is_set():
+            await asyncio.sleep(0.005)
+        return {"ok": True, "success": True, "code": 0, "message": "ok"}
+
+    app.state.ros_bridge.rpc = slow_rpc
+    joy = app.state.rp.handler.joy
+    private, key_id = pair(app)
+    with TestClient(app) as client, connect(client) as ws:
+        authenticate(ws, private, key_id)
+        recv_body(ws, "conn")
+        acquire(ws)
+        configure_skill_state(client, app, active="wave/motion/wave",
+                              progress=0.4, can_return=True)
+
+        request = Envelope()
+        request.skill_abort.request_id = "slow-abort"
+        ws.send_bytes(request.SerializeToString())
+        assert rpc_entered.wait(1.0)
+
+        timer = threading.Timer(2.0, rpc_release.set)
+        timer.daemon = True
+        timer.start()
+        try:
+            collected = []
+            ws.send_bytes(control_frame(0.5).SerializeToString())
+            started = time.monotonic()
+            heartbeat(ws, collected)
+            assert time.monotonic() - started < 0.4
+            # Ordinary input stays suppressed while the skill is active.
+            joy.send.assert_not_called()
+            assert not any(item.get("type") == "lease" and
+                           item.get("status") == "expired" for item in collected)
+        finally:
+            timer.cancel()
+
+        rpc_release.set()
+        result = recv_body(ws, "skill_command_result")
+        assert result.skill_command_result.request_id == "slow-abort"
+        assert result.skill_command_result.operation == "abort"
+        assert result.skill_command_result.accepted is True
+
+
 def test_software_stop_latches_synchronously_then_sends_ack(app):
     policy = use_policy(app, BlockingPolicy(running=True))
     policy.block_stop = True
@@ -450,6 +532,8 @@ def test_reset_stops_policy_in_background_without_blocking_heartbeat(app):
 
     policy = use_policy(app, BlockingPolicy(running=True))
     policy.block_stop = True
+    clock = [100.0]
+    app.state.control.now = lambda: clock[0]
     private, key_id = pair(app, scopes=("read", "control", "admin"))
     with TestClient(app) as client, connect(client) as ws:
         authenticate(ws, private, key_id)
@@ -461,14 +545,22 @@ def test_reset_stops_policy_in_background_without_blocking_heartbeat(app):
         ws.send_bytes(reset.SerializeToString())
         assert policy.stop_entered.wait(1.0)
 
+        # Exceed both lease TTL and input freshness while reset is in flight:
+        # the watchdog must not drop the owner.
+        clock[0] += 10.0
+        time.sleep(0.15)
+        collected = []
         started = time.monotonic()
-        heartbeat(ws)
+        heartbeat(ws, collected)
         assert time.monotonic() - started < 0.4
+        assert not any(item.get("type") == "lease" and
+                       item.get("status") == "expired" for item in collected)
         assert client.portal.call(lambda: app.state.control.owner) is not None
 
         policy.release_stop.set()
         response = recv_body(ws, "reset_response")
         assert response.reset_response.status == responses_pb2.ResponseStatus.RESPONSE_STATUS_OK
+        assert client.portal.call(lambda: app.state.control.owner) is not None
 
 
 def test_disconnect_cancels_blocked_background_policy_start(app):

@@ -122,3 +122,94 @@ def test_stop_latches_when_policy_stop_is_not_confirmed():
             await lease.stop(latch=True)
         assert lease.fault is True
     asyncio.run(run())
+
+
+def test_inflight_reset_keeps_owner_until_completion_then_idles_normally():
+    async def run():
+        clock = [10.0]
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        handler = SimpleNamespace(joy=SimpleNamespace(reset=Mock()),
+                                  policy=SimpleNamespace(running=False, stop=AsyncMock()))
+
+        async def handle(env):
+            if env.WhichOneof("body") == "reset":
+                entered.set()
+                await release.wait()
+            return []
+
+        handler.handle = handle
+        lease = ControlLease(handler, now=lambda: clock[0])
+        reset = Envelope()
+        reset.reset.SetInParent()
+        control = Envelope()
+        control.control.axes.add(axis=1, value=0.5)
+
+        await lease.acquire("a")
+        task = asyncio.create_task(lease.dispatch("a", reset))
+        await entered.wait()
+
+        # Longer than both TTL and input freshness: the in-flight operation
+        # keeps the owner, while heartbeats and controls still refresh it.
+        clock[0] += 10.0
+        await lease.expire()
+        assert lease.owner == "a"
+        assert await lease.owner_session() == "a"
+        await lease.heartbeat("a")
+        await lease.dispatch("a", control)
+        assert lease.owner == "a"
+
+        release.set()
+        await task
+        await lease.expire()
+        assert lease.owner == "a"
+
+        # After the operation finishes, normal input-freshness timeout resumes.
+        clock[0] += 0.6
+        await lease.expire()
+        assert lease.owner is None
+
+    asyncio.run(run())
+
+
+def test_release_and_latch_stop_revoke_inflight_reset_without_restore():
+    async def run():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        handler = SimpleNamespace(joy=SimpleNamespace(reset=Mock()),
+                                  policy=SimpleNamespace(running=False, stop=AsyncMock()))
+
+        async def handle(env):
+            if env.WhichOneof("body") == "reset":
+                entered.set()
+                await release.wait()
+            return []
+
+        handler.handle = handle
+        lease = ControlLease(handler)
+        reset = Envelope()
+        reset.reset.SetInParent()
+
+        await lease.acquire("a")
+        task = asyncio.create_task(lease.dispatch("a", reset))
+        await entered.wait()
+        await lease.release("a", "disconnect")
+        assert lease.owner is None
+        release.set()
+        await task
+        assert lease.owner is None
+
+        entered.clear()
+        release.clear()
+        await lease.acquire("a")
+        task = asyncio.create_task(lease.dispatch("a", reset))
+        await entered.wait()
+        lease.latch_stop()
+        assert lease.stopped is True and lease.owner is None
+        with pytest.raises(ControlError, match="latched"):
+            await lease.acquire("b")
+        release.set()
+        await task
+        assert lease.owner is None
+
+    asyncio.run(run())

@@ -259,7 +259,7 @@ def test_takeover_confirm_reject_forgery_and_release(tmp_path, monkeypatch):
             busy = recv_json(ws_b, "error")
             assert busy["code"] == "CONTROL_BUSY"
             assert busy["reason"] == "CONTROL_BUSY_BY_OTHER"
-            assert "手动取消操控或断连" in busy["message"]
+            assert "释放控制权" in busy["message"]
             assert busy["owner"]["appKeyId"] == subject_a
             assert busy["takeover"]["status"] == "pending"
             request_id = busy["takeover"]["request_id"]

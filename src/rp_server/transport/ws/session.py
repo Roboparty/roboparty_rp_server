@@ -198,7 +198,7 @@ class ControlSessions:
         rid = req["requestId"]
         await self._send(req["fromSession"], {
             "type": "takeover_result", "request_id": rid, "status": "expired",
-            "message": ("接管确认请求已超时；请先在上一个掌机上手动取消操控或断连后再重试"),
+            "message": "接管确认请求已超时；请先在上一个掌机上释放控制权后再重试",
         })
         await self._send(req["toSession"], {
             "type": "takeover_result", "request_id": rid, "status": "expired",
@@ -237,7 +237,7 @@ class ControlSessions:
             "reason": "CONTROL_BUSY_BY_OTHER",
             "message": (
                 "上一个掌机正在操控，已向其发送接管确认请求；请先在上一个掌机上"
-                "手动取消操控或断连，或等待上一台确认释放控制权后再连接"),
+                "释放控制权，或等待上一台确认释放控制权后再连接"),
             "owner": owner,
             "takeover": {
                 "request_id": req["requestId"],
@@ -303,8 +303,8 @@ class ControlSessions:
                 "code": "CONTROL_BUSY",
                 "reason": "CONTROL_BUSY_BY_OTHER",
                 "message": (
-                    "上一个控制端正在操控，请先在上一个掌机上手动取消操控或"
-                    "断连后再连接"),
+                    "上一个控制端正在操控，请先在上一个掌机上释放控制权后"
+                    "再连接"),
                 "owner": {},
                 "takeover": None,
             })
@@ -325,8 +325,8 @@ class ControlSessions:
                 "code": "CONTROL_BUSY",
                 "reason": "CONTROL_BUSY_BY_OTHER",
                 "message": (
-                    "上一个控制端正在操控，请先在上一个掌机上手动取消操控或"
-                    "断连后再连接"),
+                    "上一个控制端正在操控，请先在上一个掌机上释放控制权后"
+                    "再连接"),
                 "owner": owner_app,
                 "takeover": None,
             })
@@ -605,7 +605,7 @@ class ControlSessions:
             await self._send(req["fromSession"], {
                 "type": "takeover_result", "request_id": request_id,
                 "status": "rejected",
-                "message": "上一个掌机拒绝了接管请求，你未获得控制权；请先在上一个掌机上手动取消操控或断连后再试",
+                "message": "上一个掌机拒绝了接管请求，你未获得控制权；请先在上一个掌机上释放控制权后再试",
             })
             logger.info("control takeover rejected: from=%s by=%s",
                         req["fromSession"][:8], session[:8],

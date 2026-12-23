@@ -69,7 +69,11 @@ def test_skill_state_service_filters_to_allowed_motion_and_passes_robot_values()
         service = SkillStateService(catalog=catalog, broadcast=broadcast,
                                     clock=lambda: 42.5)
         assert service.last_received_at is None
-        assert service.stale is False
+        # No snapshot yet is reported as stale/missing truthfully.
+        assert service.stale is True
+        assert service.missing is True
+        initial = service.snapshot().skill_state
+        assert initial.stale is True and initial.missing is True
 
         changed = await service.update_status(_raw_status())
         assert changed is True
@@ -89,6 +93,7 @@ def test_skill_state_service_filters_to_allowed_motion_and_passes_robot_values()
         assert state.stale is False
         assert state.active_policy == "default"
         assert list(state.available_policies) == ["wave", "dance0", "default"]
+        assert state.missing is False
 
         # The same heartbeat snapshot is broadcast again (no deduplication).
         await service.update_status(_raw_status(playback_progress=1.0))
@@ -310,6 +315,7 @@ def test_ws_sends_filtered_skill_state_on_connect_and_each_update(app):
             ]
             assert initial.can_return is True
             assert initial.stale is False
+            assert initial.missing is False
             assert initial.active_policy == "default"
             assert list(initial.available_policies) == ["wave", "dance0", "default"]
 
@@ -344,4 +350,88 @@ def test_ws_idle_client_gets_empty_skill_state_snapshot(app):
         assert state.timestamp_ms == 0
         assert state.active_skill == ""
         assert state.executable_skills == []
-        assert state.stale is False
+        # Missing robot status must be reported as stale/missing, not normal.
+        assert state.stale is True
+        assert state.missing is True
+
+
+def test_missing_and_stale_robot_status_are_reported_truthfully():
+    async def run():
+        broadcasts = []
+
+        async def broadcast(env):
+            broadcasts.append(env)
+
+        clock = [100.0]
+        service = SkillStateService(catalog=SimpleNamespace(allowed_ids=set()),
+                                    broadcast=broadcast, clock=lambda: clock[0],
+                                    stale_timeout_s=1.0)
+        initial = service.snapshot().skill_state
+        assert initial.missing is True
+        assert initial.stale is True
+        assert service.missing is True
+
+        await service.update_status(_raw_status(), )
+        fresh = broadcasts[-1].skill_state
+        assert fresh.missing is False
+        assert fresh.stale is False
+
+        clock[0] += 1.5
+        changed = await service.check_stale()
+        assert changed is True
+        stale = broadcasts[-1].skill_state
+        assert stale.stale is True
+        # Snapshot exists (not missing) but is stale/expired.
+        assert stale.missing is False
+
+        # Replayed snapshots do not claim fresh robot truth.
+        await service.set_bridge_available(False)
+        await service.update_status(_raw_status(replayed=True))
+        assert broadcasts[-1].skill_state.stale is True
+    asyncio.run(run())
+
+
+def test_protection_four_states_from_real_robot_events_and_status():
+    async def run():
+        broadcasts = []
+
+        async def broadcast(env):
+            broadcasts.append(env)
+
+        service = SkillStateService(catalog=SimpleNamespace(allowed_ids=set()),
+                                    broadcast=broadcast)
+        await service.update_status(_raw_status(state="inference"))
+        assert broadcasts[-1].skill_state.protect_state == ""
+
+        # Protection-class robot failure event -> protecting until status confirms disabled.
+        handled = await service.on_robot_event({
+            "operation": "play_selected", "outcome": "failed",
+            "final_result": True, "code": 11, "state": "inference",
+        })
+        assert handled is True
+        assert broadcasts[-1].skill_state.protect_state == "protecting"
+
+        # Fresh status still non-disabled keeps protecting (no fake disabled).
+        await service.update_status(_raw_status(state="inference"))
+        assert broadcasts[-1].skill_state.protect_state == "protecting"
+
+        # Robot confirms disabled -> protection resolved to disabled.
+        await service.update_status(_raw_status(state="disabled"))
+        assert broadcasts[-1].skill_state.protect_state == "disabled"
+
+        # Losing fresh status truth -> protection unknown, not fake success.
+        await service.set_bridge_available(False)
+        assert broadcasts[-1].skill_state.protect_state == "unknown"
+
+        # Explicit stop/disable failure -> protect_failed from real server error.
+        await service.update_status(_raw_status(state="enabled"))
+        await service.update_status(_raw_status(state="enabled"))  # clear disabled
+        assert broadcasts[-1].skill_state.protect_state == ""
+        await service.set_protect_state("protect_failed")
+        assert broadcasts[-1].skill_state.protect_state == "protect_failed"
+
+        # Non-protection events do not invent protection state.
+        await service.set_protect_state("")
+        assert await service.on_robot_event({"operation": "x", "outcome": "failed", "code": 0}) is False
+        assert broadcasts[-1].skill_state.protect_state == ""
+    asyncio.run(run())

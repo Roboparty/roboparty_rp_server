@@ -30,9 +30,14 @@ class StatusService:
         self._inference = status_pb2.InferenceStatus(
             state=status_pb2.InferenceStatus.STATE_STOPPED)
         self._fields: dict[str, str] = {}
+        self._extra_fields_provider = None
 
     def attach(self, broadcast) -> None:
         self._broadcast = broadcast
+
+    def set_extra_fields_provider(self, provider) -> None:
+        """Live truth fields (e.g. control stop latch) evaluated on every snapshot."""
+        self._extra_fields_provider = provider
 
     # ------------------------------------------------------------------
     # Readers
@@ -71,14 +76,20 @@ class StatusService:
         return self._gamepad.present and self._gamepad.active
 
     def _build(self) -> status_pb2.RobotStatus:
+        fields = dict(self._fields)
+        if self._extra_fields_provider is not None:
+            try:
+                fields.update(self._extra_fields_provider() or {})
+            except Exception as exc:
+                logger.warning("status extra fields provider failed: %s", exc)
         return status_pb2.RobotStatus(
             seq=self._notices.last_seq if self._notices is not None else 0,
             updated_at_ms=int(time.time() * 1000),
             route=self._route,
             gamepad=self._gamepad,
             inference=self._inference,
-            fields=[status_pb2.Field(key=key, value=value)
-                    for key, value in self._fields.items()],
+            fields=[status_pb2.Field(key=key, value=str(value))
+                    for key, value in fields.items()],
         )
 
     # ------------------------------------------------------------------

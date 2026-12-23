@@ -97,6 +97,10 @@ class JoyDriverLike(RobotDriver, Protocol):
         """Merge one control frame and publish the whole state once."""
         ...
 
+    def stop_forwarding(self) -> None:
+        """Stop publishing pad input; clear state without sending neutral."""
+        ...
+
     def reset(self) -> None:
         ...
 

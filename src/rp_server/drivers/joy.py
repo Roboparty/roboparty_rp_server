@@ -41,5 +41,8 @@ class DisabledJoyDriver:
              buttons: Optional[Mapping[str, str]] = None) -> None:
         pass
 
-    def reset(self) -> None:
+    def stop_forwarding(self) -> None:
         pass
+
+    def reset(self) -> None:
+        self.stop_forwarding()

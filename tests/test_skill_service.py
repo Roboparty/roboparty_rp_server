@@ -687,6 +687,7 @@ def test_ws_active_skill_suppresses_control_until_cleared_and_keeps_stop(app):
         stop.stop.status = "request"
         stop.stop.request_id = "s1"
         ws.send_bytes(stop.SerializeToString())
+        assert recv_body(ws, "stop_ack").stop_ack.status == "received"
         assert recv_body(ws, "stop_ack").stop_ack.status == "stopped"
 
 

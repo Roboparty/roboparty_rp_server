@@ -61,11 +61,18 @@ def create_app(config: dict) -> FastAPI:
         takeover_timeout_s = 15.0
     if takeover_timeout_s <= 0:
         takeover_timeout_s = 15.0
+    async def _resync_snapshots(_session):
+        # Re-send current truth snapshots; stale/missing flags stay truthful.
+        await rt.skill_state.check_stale()
+        return [rt.status.snapshot(), rt.skill_state.snapshot()]
+
     sessions = ControlSessions(
         handler=rt.handler, lease=rt.lease, access=rt.access,
         pairing=rt.pairing, skill_service=rt.skill_service,
         takeover_timeout_s=takeover_timeout_s,
-        now=control_cfg.get("takeover_clock") or time.monotonic)
+        now=control_cfg.get("takeover_clock") or time.monotonic,
+        resync=_resync_snapshots,
+        protect_state=rt.skill_state.set_protect_state)
 
     def hardware_ready() -> bool:
         rt.hardware_status["imu"] = rt.imu.ready

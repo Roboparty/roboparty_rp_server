@@ -201,16 +201,24 @@ async def test_replay_only_status_expires_stale_without_live_heartbeat():
                                 broadcast=broadcast, clock=lambda: now[0],
                                 stale_timeout_s=1.0)
     await service.update_status(_raw_status(replayed=True))
-    # The replayed snapshot is visible, but it is not a live heartbeat.
+    # The replayed snapshot is visible, but it is not a live heartbeat, so it
+    # is reported stale truthfully (never as fresh/normal robot status).
     assert service.last_received_at is None
-    assert service.stale is False
+    assert service.stale is True
+    assert service.missing is False  # cached snapshot exists, but stale
     assert service.snapshot().skill_state.state == "inference"
+    assert service.snapshot().skill_state.stale is True
     assert broadcasts[-1].skill_state.state == "inference"
+    assert broadcasts[-1].skill_state.stale is True
 
     now[0] = 10.9
     assert await service.check_stale() is False
+    assert service.stale is True
+    # A live status heartbeat clears stale, then expires after timeout.
+    await service.update_status(_raw_status())
     assert service.stale is False
-    now[0] = 11.0
+    assert service.last_received_at == 10.9
+    now[0] = 12.0
     assert await service.check_stale() is True
     assert service.stale is True
     assert broadcasts[-1].skill_state.stale is True
@@ -528,6 +536,13 @@ def test_bridge_disconnect_stales_and_reconnect_restores_catalog_and_state(
             while not app.state.skills.allowed_ids:
                 assert time.monotonic() < deadline
                 client.portal.call(asyncio.sleep, 0.02)
+            replayed = recv_body_until(
+                ws, "skill_state",
+                lambda env: env.skill_state.state == "inference"
+                and env.skill_state.stale)
+            assert replayed.skill_state.stale is True
+            # A live robot status heartbeat clears stale; replay alone does not.
+            first.publish(_raw_status())
             recv_body_until(
                 ws, "skill_state",
                 lambda env: env.skill_state.state == "inference"

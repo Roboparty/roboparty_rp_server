@@ -23,11 +23,11 @@ class UdpJoyDriver:
         self._sock = None
         self._axes = {}
         self._buttons = {}
+        self._forwarding = False
 
     def init(self) -> bool:
         try:
             self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._write()
             logger.info("joy state -> udp://%s:%s", self._host, self._port)
             return True
         except OSError as exc:
@@ -65,7 +65,9 @@ class UdpJoyDriver:
             self._set_axis(name, value)
         for name, state in (buttons or {}).items():
             self._set_button(name, state)
-        # Empty frames publish too: the bridge reads them as liveness.
+        # Publish only when a real control frame contributed input. Never
+        # publish a neutral/default frame on behalf of a vanished pad.
+        self._forwarding = True
         self._write()
 
     def _set_button(self, name: str, state: str):
@@ -79,15 +81,19 @@ class UdpJoyDriver:
             return
         self._axes[name.lower().strip()] = clamped
 
+    def stop_forwarding(self) -> None:
+        """Drop cached pad state and stop publishing without sending a fake frame."""
+        self._axes.clear()
+        self._buttons.clear()
+        self._forwarding = False
+
     def reset(self):
-        for key in list(self._axes):
-            self._axes[key] = 0.0
-        for key in list(self._buttons):
-            self._buttons[key] = "up"
-        self._write()
+        # Explicit reset/stop drops the stale pad state; it must not masquerade
+        # as a fresh neutral control frame from the pad.
+        self.stop_forwarding()
 
     def _write(self):
-        if self._sock is None:
+        if self._sock is None or not self._forwarding:
             return
         payload = json.dumps(
             {"axes": self._axes, "buttons": self._buttons}).encode()

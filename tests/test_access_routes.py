@@ -115,8 +115,10 @@ def test_json_and_native_share_lease_and_reconnect_is_unarmed(app):
                 ws.send_json({"type": "lease.acquire"})
                 assert text(ws)["code"] == "CONTROL_BUSY"
                 json_ws.send_json({"type": "stop", "status": "request"})
-                while text(json_ws).get("type") != "stop":
-                    pass
+                while True:
+                    msg = text(json_ws)
+                    if msg.get("type") == "stop" and msg.get("status") == "stopped":
+                        break
                 app.state.rp.motors.clear_errors.assert_not_called()
                 json_ws.send_json({"type": "stop", "status": "clear"})
                 assert text(json_ws)["status"] == "cleared"

@@ -47,6 +47,7 @@ def test_skill_contract_field_numbers_and_shapes():
     assert env_fields["skill_state"].number == 48
     assert env_fields["skill_command_result"].number == 49
     assert env_fields["skill_event"].number == 50
+    assert env_fields["state_sync"].number == 25
     assert "skill-direct-v1" in PROTOCOL_FEATURES
 
     from roboparty.v1 import skill_pb2
@@ -56,6 +57,7 @@ def test_skill_contract_field_numbers_and_shapes():
         "timestamp_ms", "state", "resetting", "selected_skill", "active_skill",
         "switch_pending", "playback_progress", "executable_skills", "can_return",
         "stale", "active_policy", "available_policies",
+        "missing", "protect_state",
     ]
     assert [f.name for f in skill_pb2.SkillCommandResult.DESCRIPTOR.fields] == [
         "request_id", "skill_id", "operation", "accepted", "code", "message",

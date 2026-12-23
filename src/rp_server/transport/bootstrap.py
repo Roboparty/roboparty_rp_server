@@ -177,11 +177,17 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
             # (selected/active/executable) stay consistent with the catalog.
             await skill_state.republish()
 
+    async def _bridge_event(raw) -> None:
+        await skill_events.handle(raw)
+        # Robot error/protection events drive the protection fallback state
+        # (protecting -> disabled / protect_failed / unknown via stale).
+        await skill_state.on_robot_event(raw)
+
     bridge = RosBridgeClient(
         bridge_socket_path(config),
         on_catalog=_bridge_catalog,
         on_status=skill_state.update_status,
-        on_event=skill_events.handle,
+        on_event=_bridge_event,
         on_connected=_bridge_connected,
         on_disconnected=_bridge_disconnected,
         reconnect_delay=float(skill_cfg.get("reconnect_delay_s", 1.0)),
@@ -359,6 +365,12 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
     lease = ControlLease(handler, float(control_cfg.get("lease_ttl_s", 3.0)),
                          float(control_cfg.get("input_timeout_s", 0.5)),
                          blocked=lambda: status.gamepad_present)
+    # Expose control stop latch/fault truth in every RobotStatus snapshot; never
+    # hide a latched software stop or a failed stop behind a normal status.
+    status.set_extra_fields_provider(lambda: {
+        "control_stop_latched": "1" if lease.stopped else "0",
+        "control_stop_fault": "1" if getattr(lease, "fault", False) else "0",
+    })
     # 急停闩锁由 lease 持有；挂到驱动上，三个启动入口就都走同一条检查。
     policy.start_blocked = lambda: lease.stopped
 

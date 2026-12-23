@@ -129,7 +129,12 @@ def test_ws_authenticates_in_band_then_serves_pb_and_json(app):
         stop.stop.status = "request"
         stop.stop.request_id = "s1"
         ws.send_bytes(stop.SerializeToString())
-        assert recv_body(ws, "stop_ack").stop_ack.status == "stopped"
+        received = recv_body(ws, "stop_ack").stop_ack
+        assert received.status == "received"
+        assert received.request_id == "s1"
+        assert received.received is True and received.confirmed is False
+        final = recv_body(ws, "stop_ack").stop_ack
+        assert final.status == "stopped"
 
 
 def test_ws_applies_the_control_frame(app):
@@ -255,6 +260,9 @@ def test_ws_json_regression_after_the_auth_refactor(app):
         assert buttons["a"] == "down"
 
         ws.send_json({"type": "stop", "status": "request", "request_id": "s1"})
+        received = recv(ws, "stop")
+        assert received["status"] == "received"
+        assert received["received"] is True
         assert recv(ws, "stop")["status"] == "stopped"
         ws.send_json({"type": "stop", "status": "clear"})
         assert recv(ws, "stop")["status"] == "cleared"
@@ -328,3 +336,38 @@ def test_ws_pushes_status_then_replays_notice_tail(app):
         notice = recv_body(ws, "notice")
         assert notice.notice.code == "INFERENCE_EXITED"
         assert notice.notice.seq == 1
+
+
+def test_ws_state_sync_returns_truth_snapshots_and_missing_status_is_truthful(app):
+    from roboparty.v1 import commands_pb2
+    private, key_id = pair(app)
+    with TestClient(app) as client, connect(client) as ws:
+        authenticate(ws, private, key_id)
+        recv_body(ws, "conn")
+        # Initial truth snapshot: robot status missing/stale, never normal.
+        initial = recv_body(ws, "skill_state").skill_state
+        assert initial.stale is True
+        assert initial.missing is True
+
+        sync = Envelope()
+        sync.state_sync.request_id = "r1"
+        ws.send_bytes(sync.SerializeToString())
+        status = recv_body(ws, "status").status
+        skill = recv_body(ws, "skill_state").skill_state
+        assert status is not None
+        assert skill.missing is True and skill.stale is True
+
+        # Once real robot status arrives, resync returns fresh truth.
+        client.portal.call(app.state.skill_state.update_status, {
+            "type": "status", "timestamp_ms": 10, "state": "disabled",
+            "resetting": False, "active_policy": "default",
+            "active_entry": "", "selected_entry": "", "switch_pending": False,
+            "playback_progress": 0.0, "executable_entries": [], "can_return": False,
+        })
+        recv_body(ws, "skill_state")  # update broadcast
+        ws.send_bytes(sync.SerializeToString())
+        recv_body(ws, "status")
+        fresh = recv_body(ws, "skill_state").skill_state
+        assert fresh.missing is False
+        assert fresh.stale is False
+        assert fresh.state == "disabled"

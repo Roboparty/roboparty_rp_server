@@ -16,7 +16,7 @@ import time
 import uuid
 from pathlib import Path
 
-from ..protocol import notices as codes
+from ..protocol import DEFAULT_POLICY_NAME, notices as codes
 
 logger = logging.getLogger("rp_server.policy")
 
@@ -91,7 +91,7 @@ class PolicyDriver:
     # Lifecycle
     # ------------------------------------------------------------------
 
-    async def start(self, name: str = "default", auto: bool = False) -> bool:
+    async def start(self, name: str = "", auto: bool = False) -> bool:
         if self._proc is not None:
             if self._proc.poll() is None:
                 # 进程活着但就绪服务失联：人工重启就是要换掉它，直接拒绝会让按钮永远无效。
@@ -118,7 +118,7 @@ class PolicyDriver:
         self._updated_at_ms = int(time.time() * 1000)
         await self._sync_status()
 
-        policy = name or "default"
+        policy = str(name or "").strip() or DEFAULT_POLICY_NAME
         if not _POLICY_NAME.fullmatch(policy):
             logger.error("invalid policy name: %r", name, extra={"event_type": "policy"})
             return await self._fail_start(

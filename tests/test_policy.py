@@ -144,3 +144,15 @@ def test_repeated_start_reports_existing_instance_without_killing_it():
     assert driver.failed is True
     assert driver.state == "FAIL"
     assert driver.running is False
+
+
+def test_empty_policy_name_uses_default_policy():
+    async def scenario():
+        driver = PolicyDriver("bash -c 'sleep 5'")
+        try:
+            assert await driver.start("") is True
+            assert driver.name == "beyondmimic"
+        finally:
+            await driver.stop()
+
+    asyncio.run(scenario())

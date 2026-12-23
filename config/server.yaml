@@ -52,7 +52,7 @@ robot:
   developer_mode: false
   # 开机起一次推理（不是崩溃重启）：留空表示不自动启动。
   # 推理进程退出后只推事件，必须由人确认后再启动。
-  auto_start_policy: "default"
+  auto_start_policy: "beyondmimic"
   auto_start_delay_s: 5.0
 
 # 输入路由：/joy 只有一个发布者（rp-joy-bridge），由这里决定它读谁。

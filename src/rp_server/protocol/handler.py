@@ -19,7 +19,7 @@ import psutil
 
 from roboparty.v1 import commands_pb2, envelope_pb2, responses_pb2
 
-from . import PROTOCOL_FEATURES, PROTOCOL_VERSION
+from . import DEFAULT_POLICY_NAME, PROTOCOL_FEATURES, PROTOCOL_VERSION
 from .codec import Envelope
 from .enums import axis_name, button_name, button_state_name
 
@@ -146,15 +146,17 @@ class CommandHandler:
 
     async def _policy(self, env: Envelope) -> list[Envelope]:
         cmd = env.policy_command
+        name = str(cmd.name or "").strip()
         if cmd.action == commands_pb2.PolicyCommand.ACTION_START:
-            ok = await self.policy.start(cmd.name)
+            name = name or DEFAULT_POLICY_NAME
+            ok = await self.policy.start(name)
             state = _PolicyState.STATE_RUNNING if ok else _PolicyState.STATE_FAIL
         elif cmd.action == commands_pb2.PolicyCommand.ACTION_STOP:
             ok = await self.policy.stop()
             state = _PolicyState.STATE_STOPPED if ok is not False else _PolicyState.STATE_FAIL
         else:
             state = _PolicyState.STATE_UNSPECIFIED
-        return [self._wrap("policy_response", self._policy_response(cmd.name, state))]
+        return [self._wrap("policy_response", self._policy_response(name, state))]
 
     def _policy_state(self):
         state = getattr(self.policy, "state", None)

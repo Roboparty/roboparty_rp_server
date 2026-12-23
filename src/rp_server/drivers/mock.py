@@ -15,6 +15,8 @@ import math
 import time
 from dataclasses import dataclass
 
+from ..protocol import DEFAULT_POLICY_NAME
+
 logger = logging.getLogger("rp_server.mock")
 
 _DEFAULT_MOTOR_IDS = list(range(1, 13))
@@ -291,8 +293,8 @@ class MockPolicyDriver:
     def name(self) -> str:
         return self._name
 
-    async def start(self, name: str = "default") -> bool:
-        self._name = name or "default"
+    async def start(self, name: str = "") -> bool:
+        self._name = str(name or "").strip() or DEFAULT_POLICY_NAME
         self._running = True
         self.state = "RUNNING"
         self.pid = 0

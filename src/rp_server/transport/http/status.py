@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from google.protobuf.json_format import MessageToDict
 
 from ... import __version__
+from ...protocol import DEFAULT_POLICY_NAME
 
 
 def register(app, *, hardware_status, required_hardware, hardware_ready,
@@ -83,7 +84,7 @@ def register(app, *, hardware_status, required_hardware, hardware_ready,
             body = await request.json()
         except ValueError:
             pass
-        policy_name = str(body.get("policy", "default"))
+        policy_name = str(body.get("policy") or "").strip() or DEFAULT_POLICY_NAME
         ok = await policy.start(policy_name)
         return {"ok": ok, "state": policy.state}
 

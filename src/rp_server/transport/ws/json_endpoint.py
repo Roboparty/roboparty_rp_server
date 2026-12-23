@@ -117,6 +117,7 @@ def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions,
         except Exception as exc:
             logger.debug("JSON WS session ended: %s", exc)
         finally:
+            sessions.mark_closed(session)
             watch_task.cancel()
             send_task.cancel()
             await asyncio.gather(watch_task, send_task, return_exceptions=True)

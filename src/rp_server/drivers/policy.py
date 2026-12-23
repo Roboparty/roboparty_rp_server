@@ -16,7 +16,7 @@ import time
 import uuid
 from pathlib import Path
 
-from ..protocol import DEFAULT_POLICY_NAME, notices as codes
+from ..protocol import notices as codes
 
 logger = logging.getLogger("rp_server.policy")
 
@@ -56,7 +56,7 @@ class PolicyDriver:
                  log_path: str | None = None, lifecycle_cb=None,
                  developer_mode: bool = False, instance_check=None,
                  notice_cb=None, status_cb=None, probe_interval_s: float = 5.0,
-                 start_blocked=None):
+                 start_blocked=None, default_policy: str = ""):
         self._launch_cmd = launch_cmd
         self._log_path = log_path
         self._log_file = None
@@ -64,6 +64,7 @@ class PolicyDriver:
         self._notice_cb = notice_cb
         self._status_cb = status_cb
         self._start_blocked = start_blocked
+        self._default_policy = str(default_policy or "").strip()
         self._probe_interval_s = float(probe_interval_s)
         self._probe_task = None
         self._probe_lost = False
@@ -118,7 +119,12 @@ class PolicyDriver:
         self._updated_at_ms = int(time.time() * 1000)
         await self._sync_status()
 
-        policy = str(name or "").strip() or DEFAULT_POLICY_NAME
+        policy = str(name or "").strip() or self._default_policy
+        if not policy:
+            return await self._fail_start(
+                "no policy configured",
+                "推理启动失败：未指定策略，且未配置 robot.auto_start_policy",
+                reason="no_policy")
         if not _POLICY_NAME.fullmatch(policy):
             logger.error("invalid policy name: %r", name, extra={"event_type": "policy"})
             return await self._fail_start(

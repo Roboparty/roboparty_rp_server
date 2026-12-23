@@ -18,12 +18,11 @@ from fastapi.responses import JSONResponse
 from google.protobuf.json_format import MessageToDict
 
 from ... import __version__
-from ...protocol import DEFAULT_POLICY_NAME
 
 
 def register(app, *, hardware_status, required_hardware, hardware_ready,
              miio, mock, developer_mode, policy, joy, telemetry, motor_errors,
-             notices=None, status=None, lease=None):
+             notices=None, status=None, lease=None, default_policy=""):
     @app.get("/health")
     async def health():
         ready = hardware_ready()
@@ -84,7 +83,7 @@ def register(app, *, hardware_status, required_hardware, hardware_ready,
             body = await request.json()
         except ValueError:
             pass
-        policy_name = str(body.get("policy") or "").strip() or DEFAULT_POLICY_NAME
+        policy_name = str(body.get("policy") or "").strip() or str(default_policy or "").strip()
         ok = await policy.start(policy_name)
         return {"ok": ok, "state": policy.state}
 

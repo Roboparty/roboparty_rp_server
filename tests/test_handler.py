@@ -70,6 +70,7 @@ def _handler(**kw):
         imu=None, bms=None,
         joy=kw.get("joy", FakeJoy()),
         policy=kw.get("policy", FakePolicy()),
+        default_policy=kw.get("default_policy", ""),
     )
 
 
@@ -177,17 +178,15 @@ def test_policy_query_start_stop():
     assert policy.started == ["default"]
 
 
-def test_policy_empty_name_uses_default_policy():
-    from rp_server.protocol import DEFAULT_POLICY_NAME
-
+def test_policy_empty_name_uses_configured_default_policy():
     policy = FakePolicy(running=False)
     env = envelope_pb2.Envelope()
     env.policy_command.action = commands_pb2.PolicyCommand.ACTION_START
     env.policy_command.name = "  "
-    out = _run(_handler(policy=policy), env)
+    out = _run(_handler(policy=policy, default_policy="beyondmimic"), env)
     assert out[0].policy_response.state == responses_pb2.PolicyResponse.STATE_RUNNING
-    assert policy.started == [DEFAULT_POLICY_NAME]
-    assert out[0].policy_response.name == DEFAULT_POLICY_NAME
+    assert policy.started == ["beyondmimic"]
+    assert out[0].policy_response.name == "beyondmimic"
 
 
 def test_reset():

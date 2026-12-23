@@ -92,6 +92,7 @@ class Runtime:
     tls_spki: str
     software_sn_path: Path
     board_about: BoardAbout
+    default_policy: str
     handler: Any
     lease: Any
     telemetry: Any
@@ -203,6 +204,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         miio = MiioBackend(config)
         joy = UdpJoyDriver() if virtual_joy else DisabledJoyDriver()
     robot_cfg = config.get("robot", {})
+    default_policy = str(robot_cfg.get("auto_start_policy", "") or "").strip()
     ready_service = str(robot_cfg.get("ready_service", "start_inference"))
     ready_timeout_s = float(robot_cfg.get("ready_timeout_s", 45.0))
     control_lock = robot_cfg.get("control_lock", "/dev/shm/roboparty-control.lock")
@@ -238,7 +240,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
                                    fields=fields)
 
     if mock:
-        policy = MockPolicyDriver()
+        policy = MockPolicyDriver(default_policy=default_policy)
     else:
         policy = PolicyDriver(
             robot_cfg.get("launch_cmd", DEFAULT_LAUNCH_CMD),
@@ -251,6 +253,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
             instance_check=screen_instance_running,
             notice_cb=notices.emit,
             status_cb=_policy_status,
+            default_policy=default_policy,
         )
     hardware_cfg = config.get("hardware", {})
     required_hardware = tuple(hardware_cfg.get("required", ("motors", "imu")))
@@ -350,7 +353,8 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
 
     # --- protocol ---
     handler = CommandHandler(motors, imu, bms, joy, policy,
-                             motor_errors=board_info.motor_errors)
+                             motor_errors=board_info.motor_errors,
+                             default_policy=default_policy)
     control_cfg = config.get("control", {})
     lease = ControlLease(handler, float(control_cfg.get("lease_ttl_s", 3.0)),
                          float(control_cfg.get("input_timeout_s", 0.5)),
@@ -463,6 +467,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         tls_spki=tls_spki,
         software_sn_path=software_sn_path,
         board_about=board_about,
+        default_policy=default_policy,
         handler=handler,
         lease=lease,
         telemetry=telemetry,

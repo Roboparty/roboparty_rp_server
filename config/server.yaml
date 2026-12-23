@@ -51,6 +51,7 @@ robot:
   # enabled with RP_DEVELOPER_MODE=1.
   developer_mode: false
   # 开机起一次推理（不是崩溃重启）：留空表示不自动启动。
+  # 同时作为客户端未指定策略（空名称）时的兜底策略。
   # 推理进程退出后只推事件，必须由人确认后再启动。
   auto_start_policy: "beyondmimic"
   auto_start_delay_s: 5.0

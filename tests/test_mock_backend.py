@@ -7,7 +7,7 @@ import asyncio
 
 from fastapi.testclient import TestClient
 
-from roboparty.v1 import commands_pb2, envelope_pb2
+from roboparty.v1 import commands_pb2, envelope_pb2, responses_pb2
 
 from rp_server.drivers.base import (
     BmsDriverLike,
@@ -143,3 +143,23 @@ def test_create_app_uses_mock_backend(tmp_path, monkeypatch):
         response = asyncio.run(rp.handler.handle(env))
         errors = response[0].motor_errors.errors
         assert [(e.motor_id, e.code) for e in errors] == [(2, 2)]
+
+
+def test_empty_policy_uses_default_policy_from_config(tmp_path, monkeypatch):
+    monkeypatch.delenv("RP_SERVICE_TOKEN", raising=False)
+    monkeypatch.delenv("RP_DEVICE_KEY", raising=False)
+    app = create_app({
+        "server": {"mock": True},
+        "transports": {},
+        "tui": {"enabled": False},
+        "robot": {"auto_start_policy": "beyondmimic", "auto_start_delay_s": 3600},
+        "identity": {"device_key": str(tmp_path / "key"),
+                     "apps_path": str(tmp_path / "apps.json")},
+    })
+    with TestClient(app):
+        env = envelope_pb2.Envelope()
+        env.policy_command.action = commands_pb2.PolicyCommand.ACTION_START
+        response = asyncio.run(app.state.rp.handler.handle(env))
+        assert response[0].policy_response.state == responses_pb2.PolicyResponse.STATE_RUNNING
+        assert response[0].policy_response.name == "beyondmimic"
+        assert app.state.rp.policy.name == "beyondmimic"

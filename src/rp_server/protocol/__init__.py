@@ -5,8 +5,6 @@
 """Protocol layer: generated protobuf bindings + codec + command handler."""
 
 PROTOCOL_VERSION = 2
-# Default inference policy when the client does not name one.
-DEFAULT_POLICY_NAME = "beyondmimic"
 PROTOCOL_FEATURES = (
     "pair-pin-v2",
     "pair-code-v1",

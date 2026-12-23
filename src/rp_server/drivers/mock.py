@@ -15,8 +15,6 @@ import math
 import time
 from dataclasses import dataclass
 
-from ..protocol import DEFAULT_POLICY_NAME
-
 logger = logging.getLogger("rp_server.mock")
 
 _DEFAULT_MOTOR_IDS = list(range(1, 13))
@@ -276,7 +274,8 @@ class MockJoyDriver:
 class MockPolicyDriver:
     """Policy lifecycle stub; never spawns a ROS 2 process."""
 
-    def __init__(self) -> None:
+    def __init__(self, default_policy: str = "") -> None:
+        self._default_policy = str(default_policy or "").strip()
         self._running = False
         self._name = "none"
         self.state = "STOPPED"
@@ -294,7 +293,14 @@ class MockPolicyDriver:
         return self._name
 
     async def start(self, name: str = "") -> bool:
-        self._name = str(name or "").strip() or DEFAULT_POLICY_NAME
+        policy = str(name or "").strip() or self._default_policy
+        if not policy:
+            self._running = False
+            self.state = "FAIL"
+            self.message = "no policy configured"
+            self.updated_at_ms = int(time.time() * 1000)
+            return False
+        self._name = policy
         self._running = True
         self.state = "RUNNING"
         self.pid = 0

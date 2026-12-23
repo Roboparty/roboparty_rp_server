@@ -122,7 +122,7 @@ def create_app(config: dict) -> FastAPI:
         app.state.skill_stale_task = asyncio.create_task(
             rt.skill_state.run_watchdog(stale_tick_s), name="skill-stale-watchdog")
         await rt.route.start()
-        auto_policy = str(config.get("robot", {}).get("auto_start_policy", "") or "").strip()
+        auto_policy = rt.default_policy
         # Once per boot only: a service restart (Restart=always) or a crash
         # loop must never re-initialise motors behind the operator's back.
         # /run is root-owned, and the unit runs as robo, so key off boot_id in
@@ -203,7 +203,8 @@ def create_app(config: dict) -> FastAPI:
                            miio=rt.miio, mock=rt.mock, developer_mode=rt.developer_mode,
                            policy=rt.policy, joy=rt.joy, telemetry=rt.telemetry,
                            motor_errors=rt.board_info.motor_errors,
-                           notices=rt.notices, status=rt.status, lease=rt.lease)
+                           notices=rt.notices, status=rt.status, lease=rt.lease,
+                           default_policy=rt.default_policy)
     about_routes.register(app, board_identity=rt.board_info.identity,
                           board_about=rt.board_about,
                           hardware_status=rt.hardware_status,

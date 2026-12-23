@@ -376,8 +376,9 @@ systemctl restart rp-server
   `roboparty_inference` (underscore, not the Debian package name); `{policy}`
   is replaced by the validated `PolicyCommand.name`.
 - `robot.auto_start_policy`: start inference once per boot (empty disables it);
-  `robot.auto_start_delay_s` waits for the ROS graph, `robot.ready_timeout_s`
-  bounds the readiness probe.
+  also used as the fallback when a client starts inference without a policy
+  name (WS `PolicyCommand`, `/debug/policy/start`). `robot.auto_start_delay_s`
+  waits for the ROS graph, `robot.ready_timeout_s` bounds the readiness probe.
 - `route.poll_s` / `route.debounce_s`: gamepad polling and unplug debounce.
   `route.flag_path` is the flag the bridge reads; `route.device` pins one
   device path and is empty for auto-scan.

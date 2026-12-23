@@ -19,7 +19,7 @@ import psutil
 
 from roboparty.v1 import commands_pb2, envelope_pb2, responses_pb2
 
-from . import DEFAULT_POLICY_NAME, PROTOCOL_FEATURES, PROTOCOL_VERSION
+from . import PROTOCOL_FEATURES, PROTOCOL_VERSION
 from .codec import Envelope
 from .enums import axis_name, button_name, button_state_name
 
@@ -40,12 +40,14 @@ def _now_ms() -> int:
 class CommandHandler:
     """Routes a decoded command ``Envelope`` and returns response envelopes."""
 
-    def __init__(self, motors, imu, bms, joy, policy, motor_errors=None):
+    def __init__(self, motors, imu, bms, joy, policy, motor_errors=None,
+                 default_policy: str = ""):
         self.motors = motors
         self.imu = imu
         self.bms = bms
         self.joy = joy
         self.policy = policy
+        self._default_policy = str(default_policy or "").strip()
         # Optional async provider returning read-only motor error dicts
         # (rp_server wires this to the robopi-tui backend).
         self._motor_errors_provider = motor_errors
@@ -148,7 +150,7 @@ class CommandHandler:
         cmd = env.policy_command
         name = str(cmd.name or "").strip()
         if cmd.action == commands_pb2.PolicyCommand.ACTION_START:
-            name = name or DEFAULT_POLICY_NAME
+            name = name or self._default_policy
             ok = await self.policy.start(name)
             state = _PolicyState.STATE_RUNNING if ok else _PolicyState.STATE_FAIL
         elif cmd.action == commands_pb2.PolicyCommand.ACTION_STOP:

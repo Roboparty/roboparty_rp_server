@@ -119,7 +119,11 @@ def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions,
 
         send_task = asyncio.create_task(sender())
         session = secrets.token_hex(16)
-        sessions.register(session, ws, app_key_id)
+
+        async def send_env(env):
+            await ws.send_bytes(CODEC.encode(env))
+
+        sessions.register(session, ws, app_key_id, send_env=send_env)
         watch_task = asyncio.create_task(
             sessions.watchdog(ws, session, lambda: auth_session.token))
         try:
@@ -197,8 +201,9 @@ def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions,
                 if body is None:
                     continue
                 try:
-                    for resp in await sessions.dispatch(session, auth_session.token, env):
-                        await ws.send_bytes(CODEC.encode(resp))
+                    responses = await sessions.dispatch(session, auth_session.token, env)
+                    if responses and not await sessions.send_envelopes(session, responses):
+                        break
                 except (AuthError, ControlError) as exc:
                     await ws.send_json({"type": "error", "code": exc.code, "message": str(exc)})
                 except Exception as exc:
@@ -207,6 +212,7 @@ def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions,
         except WebSocketDisconnect:
             pass
         finally:
+            sessions.mark_closed(session)
             watch_task.cancel()
             send_task.cancel()
             await asyncio.gather(watch_task, send_task, return_exceptions=True)

@@ -29,13 +29,41 @@ class ControlLease:
         self.deadline = 0.0
         self.last_input = None
         self._lock = asyncio.Lock()
+        self._stop_lock = asyncio.Lock()
         self.fault = False
         self.stopped = False
+        self._stopping = False
 
     def status(self, status):
         return {"type": "lease", "status": status,
                 "ttl_ms": round(self.ttl_s * 1000),
                 "input_timeout_ms": round(self.input_timeout_s * 1000)}
+
+    def latch_stop(self) -> None:
+        """Latch a software stop synchronously on the receive path.
+
+        The process exit and input neutralisation run in a background task;
+        this only makes subsequent acquire/control requests fail immediately.
+        """
+        self.stopped = True
+        self.owner = None
+        self.last_input = None
+
+    async def _perform_stop_serialized(self):
+        try:
+            async with self._stop_lock:
+                await self._perform_stop("software-stop")
+        finally:
+            self._stopping = False
+
+    @staticmethod
+    def _log_detached_stop(task):
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("software stop finished after caller cancelled: %s", exc,
+                           extra={"event_type": "lease"})
 
     async def _stop(self, reason):
         # Session/watchdog cancellation must not interrupt process termination.
@@ -119,6 +147,8 @@ class ControlLease:
                 raise ControlError("STOP_FAILED", "control blocked after stop failure")
             if self.stopped:
                 raise ControlError("CONTROL_STOPPED", "software stop latched; send stop clear first")
+            if self._stopping:
+                raise ControlError("CONTROL_BUSY", "control stop in progress")
             if self.blocked is not None and self.blocked():
                 raise ControlError("CONTROL_BUSY",
                                    "physical gamepad is connected; unplug it first")
@@ -150,25 +180,55 @@ class ControlLease:
             return await self._drop_owner(reason)
 
     async def stop(self, latch=False):
-        async with self._lock:
-            if latch:
-                self.stopped = True
-            await self._stop("software-stop")
+        if latch:
+            self.latch_stop()
+        self._stopping = True
+        self.owner = None
+        self.last_input = None
+        task = asyncio.create_task(self._perform_stop_serialized())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # The shielded stop task keeps reaping the process; the cancelled
+            # connection/task does not need to wait for it.
+            task.add_done_callback(self._log_detached_stop)
+            raise
 
     async def clear_stop(self):
-        async with self._lock:
-            self.stopped = False
-            logger.info("control stop cleared", extra={"event_type": "lease"})
-            return self.status("cleared")
+        async with self._stop_lock:
+            async with self._lock:
+                self.stopped = False
+                logger.info("control stop cleared", extra={"event_type": "lease"})
+                return self.status("cleared")
 
     async def dispatch(self, session, env, authorize=None, suppress=None):
+        body = env.WhichOneof("body")
+        if body == "reset":
+            # reset stops inference (subprocess wait): validate the lease in the
+            # fast section, but never hold the lease lock across the handler.
+            async with self._lock:
+                await self._expire()
+                if authorize:
+                    authorize()
+                if self.stopped:
+                    raise ControlError("CONTROL_STOPPED",
+                                       "software stop latched; send stop clear first")
+                if self.owner != session:
+                    raise ControlError("LEASE_REQUIRED",
+                                       "explicit lease.acquire required")
+            result = await self.handler.handle(env)
+            async with self._lock:
+                self.deadline = self.now() + self.ttl_s
+            return result
         async with self._lock:
             await self._expire()
             if authorize:
                 authorize()
+            if self.stopped:
+                raise ControlError("CONTROL_STOPPED",
+                                   "software stop latched; send stop clear first")
             if self.owner != session:
                 raise ControlError("LEASE_REQUIRED", "explicit lease.acquire required")
-            body = env.WhichOneof("body")
             # Reject non-finite input before touching the device or freshness clock.
             values = ([axis.value for axis in env.control.axes] if body == "control"
                       else [env.joystick.value] if body == "joystick" else [])

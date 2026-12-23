@@ -83,6 +83,7 @@ class PolicyDriver:
         self._stop_requested = False
         self._starting = False
         self._stopping = False
+        self._lifecycle_lock = asyncio.Lock()
         self._failed = False
         self._exit_code: int | None = None
         self._message = ""
@@ -93,6 +94,26 @@ class PolicyDriver:
     # ------------------------------------------------------------------
 
     async def start(self, name: str = "", auto: bool = False) -> bool:
+        async with self._lifecycle_lock:
+            try:
+                return await self._start(name, auto)
+            except asyncio.CancelledError:
+                await self._cleanup_cancelled_start()
+                raise
+
+    async def _cleanup_cancelled_start(self) -> None:
+        """A cancelled start must not leave an untracked inference process."""
+        self._cancel_probe()
+        if self._proc is not None:
+            await self._terminate()
+            self._proc = None
+        self._starting = False
+        self._stopping = False
+        self._message = "stopped"
+        self._updated_at_ms = int(time.time() * 1000)
+        self._close_log()
+
+    async def _start(self, name: str = "", auto: bool = False) -> bool:
         if self._proc is not None:
             if self._proc.poll() is None:
                 # 进程活着但就绪服务失联：人工重启就是要换掉它，直接拒绝会让按钮永远无效。
@@ -303,6 +324,10 @@ class PolicyDriver:
         return False
 
     async def stop(self) -> bool:
+        async with self._lifecycle_lock:
+            return await self._stop()
+
+    async def _stop(self) -> bool:
         proc = self._proc
         if proc is None:
             return True

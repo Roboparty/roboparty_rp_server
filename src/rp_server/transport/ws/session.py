@@ -52,8 +52,14 @@ class ControlSessions:
         self._connections: dict[str, dict] = {}
         # At most one pending takeover confirmation request at a time.
         self._takeover: Optional[dict] = None
+        # Background work is tracked per connection so a disconnect can cancel
+        # it and responses can never be written to a dead socket.
+        self._tasks: dict[str, set[asyncio.Task]] = {}
+        # Policy lifecycle commands (start/stop/reset/software-stop) serialize
+        # on this lock in background tasks; the receive loop never awaits it.
+        self._policy_lock = asyncio.Lock()
 
-    def register(self, session, ws, app_key_id: str = "") -> None:
+    def register(self, session, ws, app_key_id: str = "", send_env=None) -> None:
         """Remember a connected (already authenticated) session for takeover."""
         app = None
         if self._pairing is not None and app_key_id:
@@ -69,6 +75,8 @@ class ControlSessions:
             "appKeyId": str(app_key_id or ""),
             "deviceName": device_name or str(app_key_id or "unknown"),
             "sendLock": asyncio.Lock(),
+            "sendEnv": send_env,
+            "closed": False,
         }
 
     def _owner_view(self, session: str) -> dict:
@@ -78,17 +86,93 @@ class ControlSessions:
         return {"appKeyId": conn.get("appKeyId", ""),
                 "deviceName": conn.get("deviceName", "")}
 
-    async def _send(self, session: str, payload: dict) -> bool:
+    async def _send_json(self, session: str, payload: dict) -> bool:
         conn = self._connections.get(session)
-        if conn is None:
+        if conn is None or conn.get("closed"):
             return False
         try:
             async with conn["sendLock"]:
+                if conn.get("closed"):
+                    return False
                 await conn["ws"].send_json(payload)
             return True
         except Exception as exc:
-            logger.debug("takeover message send failed: %s", exc)
+            logger.debug("WS message send failed: %s", exc)
             return False
+
+    async def _send(self, session: str, payload: dict) -> bool:
+        return await self._send_json(session, payload)
+
+    async def send_envelopes(self, session: str, responses) -> bool:
+        """Send Envelope responses back on the connection that issued them."""
+        conn = self._connections.get(session)
+        if conn is None or conn.get("closed"):
+            return False
+        sender = conn.get("sendEnv")
+        if sender is None:
+            return False
+        for env in responses:
+            if conn.get("closed"):
+                return False
+            try:
+                async with conn["sendLock"]:
+                    if conn.get("closed"):
+                        return False
+                    await sender(env)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("WS response send failed: %s", exc)
+                return False
+        return True
+
+    def _spawn(self, session: str, runner) -> None:
+        conn = self._connections.get(session)
+        if conn is None or conn.get("closed"):
+            runner.close()
+            return
+        task = asyncio.create_task(runner)
+        self._tasks.setdefault(session, set()).add(task)
+        task.add_done_callback(
+            lambda t, s=session: self._task_done(s, t))
+
+    def _task_done(self, session: str, task) -> None:
+        tasks = self._tasks.get(session)
+        if tasks is not None:
+            tasks.discard(task)
+            if not tasks:
+                self._tasks.pop(session, None)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("WS background task failed: %s", exc, exc_info=exc,
+                           extra={"event_type": "command"})
+
+    async def _run_envelopes(self, session: str, body: str, op, *, lock=None):
+        try:
+            if lock is None:
+                responses = await op()
+                await self.send_envelopes(session, responses)
+            else:
+                async with lock:
+                    responses = await op()
+                    await self.send_envelopes(session, responses)
+        except asyncio.CancelledError:
+            raise
+        except (AuthError, ControlError) as exc:
+            await self._send_json(session, {
+                "type": "error",
+                "code": getattr(exc, "code", "ERROR"),
+                "message": str(exc),
+            })
+        except Exception:
+            logger.warning("WS background command failed (body=%s)", body,
+                           exc_info=True, extra={"event_type": "command"})
+
+    def _spawn_envelopes(self, session: str, body: str, op, *, lock=None):
+        self._spawn(session, self._run_envelopes(session, body, op, lock=lock))
+        return []
 
     def _takeover_request_payload(self, req: dict) -> dict:
         remaining_ms = max(0, int((req["expiresAt"] - self._now()) * 1000))
@@ -250,8 +334,118 @@ class ControlSessions:
         self._takeover = req
         await self._notify_busy_owner(ws, session, owner_session, owner_app, req)
 
+    async def _slow_policy_start(self, env) -> list:
+        return await self._handler.handle(env)
+
+    async def _slow_policy_stop(self, env) -> list:
+        try:
+            await self._lease.stop()
+            state = responses_pb2.PolicyResponse.STATE_STOPPED
+        except ControlError as exc:
+            logger.warning("policy stop failed: %s", exc)
+            state = responses_pb2.PolicyResponse.STATE_FAIL
+        response = Envelope()
+        response.header.timestamp_ms = now_ms()
+        response.policy_response.CopyFrom(
+            self._handler._policy_response(env.policy_command.name, state))
+        return [response]
+
+    async def _slow_reset(self, session, token, scope, env) -> list:
+        return await self._lease.dispatch(
+            session, env, lambda: self._access.verify(token, scope),
+            suppress=None)
+
+    def _stop_ack_envelope(self, request_id: str) -> Envelope:
+        response = Envelope()
+        response.header.timestamp_ms = now_ms()
+        response.stop_ack.request_id = request_id
+        response.stop_ack.confirmed_at_ms = now_ms()
+        # rp_server can confirm the software stop only. Motor power-off and
+        # a physical E-stop are separate states; report them as unknown
+        # until a verified source exists.
+        response.stop_ack.motor_state = "unknown"
+        response.stop_ack.estop_state = "unknown"
+        return response
+
+    async def _slow_stop_request(self, request_id: str) -> list:
+        response = self._stop_ack_envelope(request_id)
+        try:
+            # Re-assert the latch in queue order (a queued clear that arrived
+            # before this stop must not leave the final state un-latched).
+            self._lease.latch_stop()
+            await self._lease.stop()
+            response.stop_ack.status = "stopped"
+            response.stop_ack.state = auth_pb2.StopAck.STATE_STOPPED
+            response.stop_ack.confirmed = True
+            response.stop_ack.software_stopped = True
+            response.stop_ack.reason = (
+                "software stop confirmed; motor/e-stop state not verified")
+        except ControlError as exc:
+            response.stop_ack.status = "failed"
+            response.stop_ack.state = auth_pb2.StopAck.STATE_FAILED
+            response.stop_ack.confirmed = False
+            response.stop_ack.software_stopped = False
+            response.stop_ack.reason = str(exc)
+        return [response]
+
+    async def _slow_stop_clear(self, request_id: str) -> list:
+        await self._lease.clear_stop()
+        response = self._stop_ack_envelope(request_id)
+        response.stop_ack.status = "cleared"
+        response.stop_ack.state = auth_pb2.StopAck.STATE_STOPPED
+        response.stop_ack.confirmed = True
+        response.stop_ack.software_stopped = False
+        response.stop_ack.reason = "software stop latch cleared"
+        return [response]
+
+    async def _slow_json_stop_request(self, session, request_id) -> None:
+        try:
+            async with self._policy_lock:
+                try:
+                    self._lease.latch_stop()
+                    await self._lease.stop()
+                    payload = {
+                        "type": "stop", "status": "stopped",
+                        "request_id": request_id, "state": "STOPPED",
+                        "confirmed": True,
+                        "reason": "process exited and stop confirmed",
+                        "timestamp": now_ms()}
+                except ControlError as exc:
+                    payload = {
+                        "type": "stop", "status": "failed",
+                        "request_id": request_id, "state": "FAIL",
+                        "confirmed": False, "reason": str(exc),
+                        "timestamp": now_ms()}
+                await self._send_json(session, payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("JSON stop command failed", exc_info=True,
+                           extra={"event_type": "command"})
+
+    async def _slow_json_stop_clear(self, session, request_id) -> None:
+        try:
+            async with self._policy_lock:
+                await self._lease.clear_stop()
+                await self._send_json(session, {
+                    "type": "stop", "status": "cleared",
+                    "request_id": request_id,
+                    "state": "STOPPED", "confirmed": True,
+                    "reason": "software stop latch cleared",
+                    "timestamp": now_ms()})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("JSON stop clear failed", exc_info=True,
+                           extra={"event_type": "command"})
+
     async def dispatch(self, session, token, env):
-        """Scope-check `token`, then route one Envelope to the handler or the lease."""
+        """Scope-check `token`, then route one Envelope to the handler or the lease.
+
+        Only guaranteed-fast in-memory work is awaited here. Policy start/stop,
+        skill orchestration, reset and software stop/clear are scheduled as
+        background tasks that send their responses back on this connection.
+        """
         body = env.WhichOneof("body")
         if body in ("skill_execute", "skill_abort"):
             # Skill requests return SkillCommandResult with their own error
@@ -259,10 +453,16 @@ class ControlSessions:
             # verified inside the skill service instead of raising JSON errors.
             if self._skill_service is None:
                 return []
-            return await self._skill_service.handle(session, token, env)
+            return self._spawn_envelopes(
+                session, body,
+                lambda: self._skill_service.handle(session, token, env))
         scope = "read" if body == "query" else "admin" if body == "reset" else "control"
         self._access.verify(token, scope)
         if body == "query":
+            if env.query.what in (commands_pb2.Query.WHAT_SYSINFO,
+                                  commands_pb2.Query.WHAT_ERRORS):
+                return self._spawn_envelopes(
+                    session, body, lambda: self._handler.handle(env))
             return await self._handler.handle(env)
         if body == "policy_command" and env.policy_command.action == commands_pb2.PolicyCommand.ACTION_START:
             # Starting inference is not motion input: a pad that lost the lease
@@ -273,54 +473,31 @@ class ControlSessions:
             if self._lease.stopped:
                 raise ControlError("CONTROL_STOPPED",
                                    "software stop latched; send stop clear first")
-            return await self._handler.handle(env)
+            return self._spawn_envelopes(
+                session, body, lambda: self._slow_policy_start(env),
+                lock=self._policy_lock)
         if body == "policy_command" and env.policy_command.action == commands_pb2.PolicyCommand.ACTION_STOP:
-            try:
-                await self._lease.stop()
-                state = responses_pb2.PolicyResponse.STATE_STOPPED
-            except ControlError as exc:
-                logger.warning("policy stop failed: %s", exc)
-                state = responses_pb2.PolicyResponse.STATE_FAIL
-            response = Envelope()
-            response.header.timestamp_ms = now_ms()
-            response.policy_response.CopyFrom(
-                self._handler._policy_response(env.policy_command.name, state))
-            return [response]
+            return self._spawn_envelopes(
+                session, body, lambda: self._slow_policy_stop(env),
+                lock=self._policy_lock)
         if body == "stop":
             request_id = env.stop.request_id or secrets.token_hex(8)
-            response = Envelope()
-            response.header.timestamp_ms = now_ms()
-            response.stop_ack.request_id = request_id
-            response.stop_ack.confirmed_at_ms = now_ms()
-            # rp_server can confirm the software stop only. Motor power-off and
-            # a physical E-stop are separate states; report them as unknown
-            # until a verified source exists.
-            response.stop_ack.motor_state = "unknown"
-            response.stop_ack.estop_state = "unknown"
             if env.stop.status == "clear":
-                await self._lease.clear_stop()
-                response.stop_ack.status = "cleared"
-                response.stop_ack.state = auth_pb2.StopAck.STATE_STOPPED
-                response.stop_ack.confirmed = True
-                response.stop_ack.software_stopped = False
-                response.stop_ack.reason = "software stop latch cleared"
-            else:
-                try:
-                    await self._lease.stop(latch=True)
-                    self._holders.discard(session)
-                    response.stop_ack.status = "stopped"
-                    response.stop_ack.state = auth_pb2.StopAck.STATE_STOPPED
-                    response.stop_ack.confirmed = True
-                    response.stop_ack.software_stopped = True
-                    response.stop_ack.reason = (
-                        "software stop confirmed; motor/e-stop state not verified")
-                except ControlError as exc:
-                    response.stop_ack.status = "failed"
-                    response.stop_ack.state = auth_pb2.StopAck.STATE_FAILED
-                    response.stop_ack.confirmed = False
-                    response.stop_ack.software_stopped = False
-                    response.stop_ack.reason = str(exc)
-            return [response]
+                return self._spawn_envelopes(
+                    session, body,
+                    lambda: self._slow_stop_clear(request_id),
+                    lock=self._policy_lock)
+            self._lease.latch_stop()
+            self._holders.discard(session)
+            return self._spawn_envelopes(
+                session, body,
+                lambda: self._slow_stop_request(request_id),
+                lock=self._policy_lock)
+        if body == "reset":
+            return self._spawn_envelopes(
+                session, body,
+                lambda: self._slow_reset(session, token, scope, env),
+                lock=self._policy_lock)
         suppress = None
         if self._skill_service is not None:
             suppress = self._skill_service.has_active_skill
@@ -459,29 +636,14 @@ class ControlSessions:
         request_id = str(msg.get("request_id", "") or secrets.token_hex(8))
         if status == "request":
             self._access.verify(token, "control")
-            try:
-                await self._lease.stop(latch=True)
-                self._holders.discard(session)
-                await ws.send_json({
-                    "type": "stop", "status": "stopped",
-                    "request_id": request_id, "state": "STOPPED",
-                    "confirmed": True,
-                    "reason": "process exited and stop confirmed",
-                    "timestamp": now_ms()})
-            except ControlError as exc:
-                await ws.send_json({
-                    "type": "stop", "status": "failed",
-                    "request_id": request_id, "state": "FAIL",
-                    "confirmed": False, "reason": str(exc),
-                    "timestamp": now_ms()})
+            self._lease.latch_stop()
+            self._holders.discard(session)
+            self._spawn(session,
+                        self._slow_json_stop_request(session, request_id))
         elif status == "clear":
             self._access.verify(token, "control")
-            await self._lease.clear_stop()
-            await ws.send_json({"type": "stop", "status": "cleared",
-                                "request_id": request_id,
-                                "state": "STOPPED", "confirmed": True,
-                                "reason": "software stop latch cleared",
-                                "timestamp": now_ms()})
+            self._spawn(session,
+                        self._slow_json_stop_clear(session, request_id))
         return True
 
     async def watchdog(self, ws, session, token_getter):
@@ -515,8 +677,21 @@ class ControlSessions:
                     await ws.close(code=1008)
                 return
 
+    def mark_closed(self, session) -> None:
+        """Stop any in-flight background response from targeting this socket."""
+        conn = self._connections.get(session)
+        if conn is not None:
+            conn["closed"] = True
+
     async def disconnect(self, session):
-        """The connection is gone: give the lease back and forget the session."""
+        """The connection is gone: cancel background work and forget the session."""
+        self.mark_closed(session)
+        tasks = list(self._tasks.pop(session, ()))
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         was_owner = self._lease.owner == session
         await self._lease.release(session, "disconnect")
         self._holders.discard(session)

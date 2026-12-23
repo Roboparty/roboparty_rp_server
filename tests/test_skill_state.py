@@ -50,10 +50,10 @@ def _raw_status(**overrides):
 async def _catalog():
     catalog = SkillCatalogService()
     await catalog.update_catalog([
-        {"id": "wave/motion/wave", "kind": "motion"},
-        {"id": "dance0/motion/dance0", "kind": "motion"},
-        {"id": "default/latent/foo", "kind": "latent"},
-        {"id": "default/live", "kind": "live"},
+        {"id": "wave/motion/wave", "kind": "motion", "policy": "wave"},
+        {"id": "dance0/motion/dance0", "kind": "motion", "policy": "dance0"},
+        {"id": "default/latent/foo", "kind": "latent", "policy": "default"},
+        {"id": "default/live", "kind": "live", "policy": "default"},
     ])
     return catalog
 
@@ -87,6 +87,8 @@ def test_skill_state_service_filters_to_allowed_motion_and_passes_robot_values()
         ]
         assert state.can_return is True
         assert state.stale is False
+        assert state.active_policy == "default"
+        assert list(state.available_policies) == ["wave", "dance0", "default"]
 
         # The same heartbeat snapshot is broadcast again (no deduplication).
         await service.update_status(_raw_status(playback_progress=1.0))
@@ -114,6 +116,8 @@ def test_skill_state_service_ignores_bad_payloads_and_defaults_to_empty():
     service = SkillStateService(catalog=SimpleNamespace(allowed_ids=set()))
     assert service.snapshot().skill_state.state == ""
     assert service.snapshot().skill_state.active_skill == ""
+    assert service.snapshot().skill_state.active_policy == ""
+    assert list(service.snapshot().skill_state.available_policies) == []
     assert service.snapshot().skill_state.playback_progress == 0.0
     assert asyncio.run(service.update_status("bad")) is False
     assert service.last_received_at is None
@@ -283,9 +287,9 @@ def test_ws_sends_filtered_skill_state_on_connect_and_each_update(app):
     private, key_id = pair(app)
     with TestClient(app) as client:
         client.portal.call(app.state.skills.update_catalog, [
-            {"id": "wave/motion/wave", "kind": "motion"},
-            {"id": "dance0/motion/dance0", "kind": "motion"},
-            {"id": "default/latent/foo", "kind": "latent"},
+            {"id": "wave/motion/wave", "kind": "motion", "policy": "wave"},
+            {"id": "dance0/motion/dance0", "kind": "motion", "policy": "dance0"},
+            {"id": "default/latent/foo", "kind": "latent", "policy": "default"},
         ])
         client.portal.call(app.state.skill_state.update_status, _raw_status())
         with client.websocket_connect(
@@ -306,6 +310,8 @@ def test_ws_sends_filtered_skill_state_on_connect_and_each_update(app):
             ]
             assert initial.can_return is True
             assert initial.stale is False
+            assert initial.active_policy == "default"
+            assert list(initial.available_policies) == ["wave", "dance0", "default"]
 
             client.portal.call(
                 app.state.skill_state.update_status,

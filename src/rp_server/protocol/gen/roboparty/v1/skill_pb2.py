@@ -13,7 +13,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x18roboparty/v1/skill.proto\x12\x0croboparty.v1\",\n\nSkillEntry\x12\n\n\x02id\x18\x01 \x01(\t\x12\x0c\n\x04kind\x18\x02 \x01(\tJ\x04\x08\x03\x10\x10\"9\n\x0cSkillCatalog\x12)\n\x07\x65ntries\x18\x01 \x03(\x0b\x32\x18.roboparty.v1.SkillEntry\"\xe3\x01\n\nSkillState\x12\x14\n\x0ctimestamp_ms\x18\x01 \x01(\x04\x12\r\n\x05state\x18\x02 \x01(\t\x12\x11\n\tresetting\x18\x03 \x01(\x08\x12\x16\n\x0eselected_skill\x18\x04 \x01(\t\x12\x14\n\x0c\x61\x63tive_skill\x18\x05 \x01(\t\x12\x16\n\x0eswitch_pending\x18\x06 \x01(\x08\x12\x19\n\x11playback_progress\x18\x07 \x01(\x02\x12\x19\n\x11\x65xecutable_skills\x18\x08 \x03(\t\x12\x12\n\ncan_return\x18\t \x01(\x08\x12\r\n\x05stale\x18\n \x01(\x08\";\n\x13SkillExecuteRequest\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\x10\n\x08skill_id\x18\x02 \x01(\t\"\'\n\x11SkillAbortRequest\x12\x12\n\nrequest_id\x18\x01 \x01(\t\"~\n\x12SkillCommandResult\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\x10\n\x08skill_id\x18\x02 \x01(\t\x12\x11\n\toperation\x18\x03 \x01(\t\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x04 \x01(\x08\x12\x0c\n\x04\x63ode\x18\x05 \x01(\r\x12\x0f\n\x07message\x18\x06 \x01(\t\"\x8a\x01\n\nSkillEvent\x12\x11\n\toperation\x18\x01 \x01(\t\x12\x0f\n\x07outcome\x18\x02 \x01(\t\x12\x14\n\x0c\x66inal_result\x18\x03 \x01(\x08\x12\x0c\n\x04\x63ode\x18\x04 \x01(\r\x12\x0f\n\x07message\x18\x05 \x01(\t\x12\r\n\x05state\x18\x06 \x01(\t\x12\x14\n\x0ctimestamp_ms\x18\x07 \x01(\x04\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x18roboparty/v1/skill.proto\x12\x0croboparty.v1\",\n\nSkillEntry\x12\n\n\x02id\x18\x01 \x01(\t\x12\x0c\n\x04kind\x18\x02 \x01(\tJ\x04\x08\x03\x10\x10\"9\n\x0cSkillCatalog\x12)\n\x07\x65ntries\x18\x01 \x03(\x0b\x32\x18.roboparty.v1.SkillEntry\"\x96\x02\n\nSkillState\x12\x14\n\x0ctimestamp_ms\x18\x01 \x01(\x04\x12\r\n\x05state\x18\x02 \x01(\t\x12\x11\n\tresetting\x18\x03 \x01(\x08\x12\x16\n\x0eselected_skill\x18\x04 \x01(\t\x12\x14\n\x0c\x61\x63tive_skill\x18\x05 \x01(\t\x12\x16\n\x0eswitch_pending\x18\x06 \x01(\x08\x12\x19\n\x11playback_progress\x18\x07 \x01(\x02\x12\x19\n\x11\x65xecutable_skills\x18\x08 \x03(\t\x12\x12\n\ncan_return\x18\t \x01(\x08\x12\r\n\x05stale\x18\n \x01(\x08\x12\x15\n\ractive_policy\x18\x0b \x01(\t\x12\x1a\n\x12\x61vailable_policies\x18\x0c \x03(\t\";\n\x13SkillExecuteRequest\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\x10\n\x08skill_id\x18\x02 \x01(\t\"\'\n\x11SkillAbortRequest\x12\x12\n\nrequest_id\x18\x01 \x01(\t\"~\n\x12SkillCommandResult\x12\x12\n\nrequest_id\x18\x01 \x01(\t\x12\x10\n\x08skill_id\x18\x02 \x01(\t\x12\x11\n\toperation\x18\x03 \x01(\t\x12\x10\n\x08\x61\x63\x63\x65pted\x18\x04 \x01(\x08\x12\x0c\n\x04\x63ode\x18\x05 \x01(\r\x12\x0f\n\x07message\x18\x06 \x01(\t\"\x8a\x01\n\nSkillEvent\x12\x11\n\toperation\x18\x01 \x01(\t\x12\x0f\n\x07outcome\x18\x02 \x01(\t\x12\x14\n\x0c\x66inal_result\x18\x03 \x01(\x08\x12\x0c\n\x04\x63ode\x18\x04 \x01(\r\x12\x0f\n\x07message\x18\x05 \x01(\t\x12\r\n\x05state\x18\x06 \x01(\t\x12\x14\n\x0ctimestamp_ms\x18\x07 \x01(\x04\x62\x06proto3')
 
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, globals())
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'roboparty.v1.skill_pb2', globals())
@@ -25,13 +25,13 @@ if _descriptor._USE_C_DESCRIPTORS == False:
   _SKILLCATALOG._serialized_start=88
   _SKILLCATALOG._serialized_end=145
   _SKILLSTATE._serialized_start=148
-  _SKILLSTATE._serialized_end=375
-  _SKILLEXECUTEREQUEST._serialized_start=377
-  _SKILLEXECUTEREQUEST._serialized_end=436
-  _SKILLABORTREQUEST._serialized_start=438
-  _SKILLABORTREQUEST._serialized_end=477
-  _SKILLCOMMANDRESULT._serialized_start=479
-  _SKILLCOMMANDRESULT._serialized_end=605
-  _SKILLEVENT._serialized_start=608
-  _SKILLEVENT._serialized_end=746
+  _SKILLSTATE._serialized_end=426
+  _SKILLEXECUTEREQUEST._serialized_start=428
+  _SKILLEXECUTEREQUEST._serialized_end=487
+  _SKILLABORTREQUEST._serialized_start=489
+  _SKILLABORTREQUEST._serialized_end=528
+  _SKILLCOMMANDRESULT._serialized_start=530
+  _SKILLCOMMANDRESULT._serialized_end=656
+  _SKILLEVENT._serialized_start=659
+  _SKILLEVENT._serialized_end=797
 # @@protoc_insertion_point(module_scope)

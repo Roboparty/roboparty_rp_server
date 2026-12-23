@@ -172,6 +172,20 @@ class SkillStateService:
         except TypeError:
             return set()
 
+    def _available_policies(self) -> list[str]:
+        catalog = self._catalog
+        if catalog is None:
+            return []
+        policies = getattr(catalog, "policies", None)
+        if callable(policies):
+            policies = policies()
+        if not policies:
+            return []
+        try:
+            return [str(item) for item in policies if str(item or "").strip()]
+        except TypeError:
+            return []
+
     def _executable_entries(self, allowed: set[str]) -> list[str]:
         executable: list[str] = []
         seen: set[str] = set()
@@ -212,6 +226,10 @@ class SkillStateService:
         return self._filtered_entry("active_entry", self._allowed_ids())
 
     @property
+    def active_policy(self) -> str:
+        return str(self._raw.get("active_policy") or "")
+
+    @property
     def executable_skill_ids(self) -> list[str]:
         return self._executable_entries(self._allowed_ids())
 
@@ -232,6 +250,8 @@ class SkillStateService:
             executable_skills=self._executable_entries(allowed),
             can_return=_as_bool(raw.get("can_return", False)),
             stale=bool(self.stale),
+            active_policy=str(raw.get("active_policy") or ""),
+            available_policies=self._available_policies(),
         )
 
     def snapshot(self) -> Envelope:

@@ -87,6 +87,7 @@ def test_conn_query():
     h = _handler(motors=FakeMotors(ready=True))
     out = _run(h, _query(commands_pb2.Query.WHAT_CONN))
     assert len(out) == 1 and out[0].conn.hardware_ok is True
+    assert "skill-direct-v1" in out[0].conn.features
 
     h = _handler(motors=FakeMotors(ready=False))
     out = _run(h, _query(commands_pb2.Query.WHAT_CONN))

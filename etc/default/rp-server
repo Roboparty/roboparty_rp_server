@@ -22,5 +22,7 @@ RP_LOG_LEVEL=info
 # RP_VIRTUAL_JOY=1
 # RP_JOY_UDP_PORT=9123
 # RP_IMU_UDP_PORT=9124
+# Shared Unix socket for rp-ros-bridge (catalog/status/events/RPC).
+# RP_ROS_BRIDGE_SOCKET=/dev/shm/roboparty-ros-bridge.sock
 # Joystick source for start_robot.sh: physical (joy_node) or app (joy_bridge.py).
 # JOY_SOURCE=physical

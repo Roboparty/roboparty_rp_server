@@ -47,6 +47,11 @@ def create_app(config: dict) -> FastAPI:
     app.state.tui = rt.tui
     app.state.notices = rt.notices
     app.state.status = rt.status
+    app.state.skills = rt.skills
+    app.state.skill_state = rt.skill_state
+    app.state.skill_events = rt.skill_events
+    app.state.skill_service = rt.skill_service
+    app.state.ros_bridge = rt.bridge
     app.state.route = rt.route
     app.state.board_about = rt.board_about
     control_cfg = config.get("control", {}) or {}
@@ -58,7 +63,8 @@ def create_app(config: dict) -> FastAPI:
         takeover_timeout_s = 15.0
     sessions = ControlSessions(
         handler=rt.handler, lease=rt.lease, access=rt.access,
-        pairing=rt.pairing, takeover_timeout_s=takeover_timeout_s,
+        pairing=rt.pairing, skill_service=rt.skill_service,
+        takeover_timeout_s=takeover_timeout_s,
         now=control_cfg.get("takeover_clock") or time.monotonic)
 
     def hardware_ready() -> bool:
@@ -111,6 +117,10 @@ def create_app(config: dict) -> FastAPI:
         else:
             logger.info("required hardware ready: %s", ", ".join(rt.required_hardware))
         await rt.telemetry.start()
+        await rt.bridge.start()
+        stale_tick_s = float((config.get("skill", {}) or {}).get("stale_tick_s", 0.1))
+        app.state.skill_stale_task = asyncio.create_task(
+            rt.skill_state.run_watchdog(stale_tick_s), name="skill-stale-watchdog")
         await rt.route.start()
         auto_policy = str(config.get("robot", {}).get("auto_start_policy", "") or "").strip()
         # Once per boot only: a service restart (Restart=always) or a crash
@@ -152,7 +162,12 @@ def create_app(config: dict) -> FastAPI:
         task = getattr(app.state, "auto_start_task", None)
         if task is not None:
             task.cancel()
+        stale_task = getattr(app.state, "skill_stale_task", None)
+        if stale_task is not None:
+            stale_task.cancel()
+            await asyncio.gather(stale_task, return_exceptions=True)
         await rt.route.stop()
+        await rt.bridge.stop()
         try:
             await rt.lease.stop()
         except Exception as exc:
@@ -207,6 +222,7 @@ def create_app(config: dict) -> FastAPI:
     proto_endpoint.register(app, access=rt.access, pairing=rt.pairing, jwt_key=rt.jwt_key,
                             jwt_ttl_s=rt.jwt_ttl_s, telemetry=rt.telemetry,
                             sessions=sessions, hardware_ready=hardware_ready,
-                            notices=rt.notices, status=rt.status)
+                            notices=rt.notices, status=rt.status, skills=rt.skills,
+                            skill_state=rt.skill_state)
 
     return app

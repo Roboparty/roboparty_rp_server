@@ -37,12 +37,14 @@ class ControlSessions:
     """Lease bookkeeping and message handlers for every WebSocket session."""
 
     def __init__(self, *, handler, lease, access, pairing=None,
+                 skill_service=None,
                  takeover_timeout_s: float = TAKEOVER_TIMEOUT_S,
                  now=time.monotonic):
         self._handler = handler
         self._lease = lease
         self._access = access
         self._pairing = pairing
+        self._skill_service = skill_service
         self._takeover_timeout_s = float(takeover_timeout_s)
         self._now = now
         self._holders: set = set()
@@ -251,6 +253,13 @@ class ControlSessions:
     async def dispatch(self, session, token, env):
         """Scope-check `token`, then route one Envelope to the handler or the lease."""
         body = env.WhichOneof("body")
+        if body in ("skill_execute", "skill_abort"):
+            # Skill requests return SkillCommandResult with their own error
+            # codes (including control-scope / lease denials), so they are
+            # verified inside the skill service instead of raising JSON errors.
+            if self._skill_service is None:
+                return []
+            return await self._skill_service.handle(session, token, env)
         scope = "read" if body == "query" else "admin" if body == "reset" else "control"
         self._access.verify(token, scope)
         if body == "query":
@@ -312,8 +321,12 @@ class ControlSessions:
                     response.stop_ack.software_stopped = False
                     response.stop_ack.reason = str(exc)
             return [response]
+        suppress = None
+        if self._skill_service is not None:
+            suppress = self._skill_service.has_active_skill
         return await self._lease.dispatch(session, env,
-                                          lambda: self._access.verify(token, scope))
+                                          lambda: self._access.verify(token, scope),
+                                          suppress=suppress)
 
     async def lease_message(self, ws, session, token, msg):
         """JSON heartbeat / lease.acquire / lease.release; False for anything else."""

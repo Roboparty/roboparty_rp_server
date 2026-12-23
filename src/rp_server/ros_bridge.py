@@ -11,6 +11,7 @@ restarted rp_server recovers them without restarting the robot or the inference
 node.
 """
 
+import inspect
 import json
 import logging
 import os
@@ -89,9 +90,9 @@ class UnixLineBridge:
 
     ``publish(message, replay=True)`` stores the latest snapshot by message type
     and broadcasts it to every connected client. New connections receive all
-    stored snapshots immediately. Future status/event notifications can be
-    published through the same path, and inbound RPC lines are handed to
-    ``on_message`` (which may return a dict reply or None).
+    stored snapshots immediately. Inbound RPC lines are handed to ``on_message``:
+    it may return a dict reply immediately or accept a second ``reply`` callback
+    for asynchronous responses (sent only to that client, thread-safely).
     """
 
     def __init__(self, path: str | None = None, *, on_message=None):
@@ -188,7 +189,15 @@ class UnixLineBridge:
                 self._replays[str(message["type"])] = message
         if self._listener is None:
             return
-        self._outbox.put(message)
+        self._outbox.put((None, message))
+        self._wake()
+
+    def _reply_to(self, conn, message: dict) -> None:
+        if not isinstance(message, dict):
+            return
+        if self._listener is None:
+            return
+        self._outbox.put((conn, message))
         self._wake()
 
     def _wake(self):
@@ -250,10 +259,16 @@ class UnixLineBridge:
     def _flush_outbox(self):
         while True:
             try:
-                message = self._outbox.get_nowait()
+                target, message = self._outbox.get_nowait()
             except queue.Empty:
                 return
-            for conn in list(self._clients):
+            if target is None:
+                targets = list(self._clients)
+            elif target in self._clients:
+                targets = [target]
+            else:
+                targets = []
+            for conn in targets:
                 self._send_json(conn, message)
 
     def _send_json(self, conn, message: dict):
@@ -316,20 +331,130 @@ class UnixLineBridge:
         if self.on_message is None:
             return
         try:
-            reply = self.on_message(message)
+            if self._accepts_reply(self.on_message):
+                reply = self.on_message(message, lambda payload: self._reply_to(conn, payload))
+            else:
+                reply = self.on_message(message)
         except Exception:
             logger.warning("ROS bridge message handler failed", exc_info=True)
             return
         if isinstance(reply, dict):
             self._send_json(conn, reply)
 
+    @staticmethod
+    def _accepts_reply(handler) -> bool:
+        try:
+            sig = inspect.signature(handler)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == param.VAR_POSITIONAL:
+                return True
+        positional = [p for p in sig.parameters.values()
+                      if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        return len(positional) >= 2
+
+
+class RosServiceInvoker:
+    """Call ROS service clients and normalize replies for the JSON channel.
+
+    Polls the service future from a bridge worker thread while the main rclpy
+    executor keeps spinning. Each call has an independent timeout so a stuck
+    service never blocks the Unix socket loop or other requests.
+    """
+
+    METHODS = ("select_policy", "play_selected", "return_to_initial")
+
+    def __init__(self, clients: dict, request_builders: dict, *,
+                 timeout_s: float = 2.0, clock=time.monotonic,
+                 sleep=time.sleep, poll_s: float = 0.01):
+        self._clients = clients or {}
+        self._request_builders = request_builders or {}
+        self._timeout_s = max(0.05, float(timeout_s))
+        self._clock = clock
+        self._sleep = sleep
+        self._poll_s = max(0.001, float(poll_s))
+
+    def call(self, method: str, params=None) -> dict:
+        params = params if isinstance(params, dict) else {}
+        client = self._clients.get(method)
+        builder = self._request_builders.get(method)
+        if method not in self.METHODS or client is None or builder is None:
+            return {"ok": False, "success": False, "code": 1,
+                    "message": f"unknown ROS service: {method}"}
+        try:
+            request = builder(params)
+        except Exception as exc:
+            return {"ok": False, "success": False, "code": 1,
+                    "message": f"invalid RPC params: {exc}"}
+        deadline = self._clock() + self._timeout_s
+        wait = getattr(client, "wait_for_service", None)
+        if callable(wait):
+            try:
+                remaining = max(0.0, deadline - self._clock())
+                if wait(timeout_sec=remaining) is False:
+                    return self._timeout(method)
+            except Exception:
+                pass
+        try:
+            future = client.call_async(request)
+        except Exception as exc:
+            return {"ok": False, "success": False, "code": 99,
+                    "message": f"{method} service call failed: {exc}"}
+        while not future.done():
+            now = self._clock()
+            if now >= deadline:
+                cancel = getattr(future, "cancel", None)
+                if callable(cancel):
+                    try:
+                        cancel()
+                    except Exception:
+                        pass
+                return self._timeout(method)
+            self._sleep(min(self._poll_s, max(0.0, deadline - now)))
+        try:
+            response = future.result()
+        except Exception as exc:
+            return {"ok": False, "success": False, "code": 99,
+                    "message": f"{method} service failed: {exc}"}
+        return self._encode_response(method, response)
+
+    @staticmethod
+    def _timeout(method: str) -> dict:
+        return {"ok": False, "success": False, "timeout": True, "code": 6,
+                "message": f"{method} service timed out"}
+
+    @staticmethod
+    def _encode_response(method: str, response) -> dict:
+        success = bool(getattr(response, "success", False))
+        message = str(getattr(response, "message", "") or "")
+        if method == "select_policy":
+            try:
+                code = int(getattr(response, "code", 0) or 0)
+            except (TypeError, ValueError):
+                code = 0
+            return {
+                "ok": True,
+                "success": success,
+                "code": code,
+                "message": message,
+                "selected_entry": str(getattr(response, "selected_entry", "") or ""),
+            }
+        return {
+            "ok": True,
+            "success": success,
+            "code": 0 if success else 1,
+            "message": message,
+        }
+
 
 class BridgeController:
-    """Turns ROS callbacks into bridge channel messages."""
+    """Turns ROS callbacks and bridge RPC lines into channel messages."""
 
-    def __init__(self, bridge: UnixLineBridge, *, send_imu=None):
+    def __init__(self, bridge: UnixLineBridge, *, send_imu=None, rpc_call=None):
         self.bridge = bridge
         self._send_imu = send_imu
+        self._rpc_call = rpc_call
 
     def on_catalog(self, msg):
         self.bridge.publish(encode_catalog(msg), replay=True)
@@ -340,6 +465,46 @@ class BridgeController:
     def on_imu(self, msg):
         if self._send_imu is not None:
             self._send_imu(encode_imu(msg))
+
+    def on_message(self, message, reply=None):
+        if not isinstance(message, dict) or message.get("type") != "rpc":
+            return None
+        request_id = str(message.get("request_id") or "")
+        method = str(message.get("method") or "")
+        params = message.get("params")
+        if not isinstance(params, dict):
+            params = {}
+        if not params and message.get("name") is not None:
+            params = {"name": message.get("name")}
+
+        def _run():
+            try:
+                if self._rpc_call is None:
+                    result = {"ok": False, "success": False, "code": 1,
+                              "message": "ROS bridge RPC unavailable"}
+                else:
+                    result = self._rpc_call(method, params)
+                if not isinstance(result, dict):
+                    result = {"ok": False, "success": False, "code": 99,
+                              "message": "invalid RPC result"}
+            except Exception as exc:
+                logger.warning("ROS bridge RPC failed: %s", exc, exc_info=True)
+                result = {"ok": False, "success": False, "code": 99,
+                          "message": str(exc)}
+            payload = {"type": "rpc_result", "request_id": request_id,
+                       "method": method}
+            payload.update(result)
+            if reply is not None:
+                reply(payload)
+            else:
+                self.bridge.publish(payload)
+
+        if reply is None:
+            _run()
+        else:
+            threading.Thread(target=_run, name="ros-bridge-rpc",
+                             daemon=True).start()
+        return None
 
 
 def attach_node(node, controller: BridgeController, *, catalog_type, status_type,
@@ -357,11 +522,13 @@ def main():
     from rclpy.executors import ExternalShutdownException
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
     from roboparty_inference.msg import PolicyCatalog, RobotStatus
+    from roboparty_inference.srv import SelectPolicy
     from sensor_msgs.msg import Imu
+    from std_srvs.srv import Trigger
 
     rclpy.init()
     node = rclpy.create_node("rp_ros_bridge")
-    bridge = UnixLineBridge().start()
+    bridge = UnixLineBridge()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
         sender.setblocking(False)
 
@@ -371,7 +538,27 @@ def main():
             except BlockingIOError:
                 pass
 
-        controller = BridgeController(bridge, send_imu=send_imu)
+        select_client = node.create_client(SelectPolicy, "/select_policy")
+        play_client = node.create_client(Trigger, "/play_selected")
+        return_client = node.create_client(Trigger, "/return_to_initial")
+        invoker = RosServiceInvoker(
+            {
+                "select_policy": select_client,
+                "play_selected": play_client,
+                "return_to_initial": return_client,
+            },
+            {
+                "select_policy": lambda params: SelectPolicy.Request(
+                    name=str(params.get("name") or "")),
+                "play_selected": lambda params: Trigger.Request(),
+                "return_to_initial": lambda params: Trigger.Request(),
+            },
+            timeout_s=float(os.environ.get("RP_SKILL_SERVICE_TIMEOUT_S", "2.0")),
+        )
+        controller = BridgeController(bridge, send_imu=send_imu,
+                                      rpc_call=invoker.call)
+        bridge.on_message = controller.on_message
+        bridge.start()
         imu_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         catalog_qos = QoSProfile(
             depth=1,

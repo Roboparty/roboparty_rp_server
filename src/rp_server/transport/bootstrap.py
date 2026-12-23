@@ -46,6 +46,7 @@ from ..monitors.segment import SegmentRecorder
 from ..protocol.control_lease import ControlLease
 from ..protocol.handler import CommandHandler
 from ..protocol.notices import NoticeLog
+from ..protocol.skill_service import SkillService
 from ..protocol.skill_state import SkillStateService
 from ..protocol.skills import SkillCatalogService
 from ..protocol.status import StatusService
@@ -102,6 +103,7 @@ class Runtime:
     status: Any
     skills: Any
     skill_state: Any
+    skill_service: Any
     bridge: Any
     route: Any
     state_dir: Any
@@ -337,6 +339,18 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
     skill_state.attach(telemetry.broadcast)
     route = RouteArbiter(status=status, notice_log=notices, lease=lease,
                          config=config.get("route", {}))
+    skill_service = SkillService(
+        access=access,
+        bridge=bridge,
+        catalog=skills,
+        state=skill_state,
+        lease=lease,
+        route_provider=lambda: route.route,
+        status_route_provider=lambda: status.route,
+        clock=skill_cfg.get("clock") or time.monotonic,
+        rpc_timeout_s=float(skill_cfg.get("rpc_timeout_s", 3.0)),
+        assumed_active_ttl_s=float(skill_cfg.get("assumed_active_ttl_s", 1.0)),
+    )
 
     rp = AppState(
         config=config,
@@ -431,6 +445,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         status=status,
         skills=skills,
         skill_state=skill_state,
+        skill_service=skill_service,
         bridge=bridge,
         route=route,
         state_dir=state_dir,

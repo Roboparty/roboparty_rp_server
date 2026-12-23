@@ -4,8 +4,8 @@
 """rp_server client for the rp-ros-bridge Unix socket JSON line channel.
 
 rp_server stays ROS-free: it connects to the sidecar's local Unix socket and
-consumes newline-delimited JSON notifications (catalog and robot status now;
-events and RPC replies are layered on the same channel later). A missing or
+consumes newline-delimited JSON notifications (catalog and robot status) while
+sending request-id-correlated RPC lines (skill service calls). A missing or
 restarted bridge is retried in the background; on reconnect the bridge replays
 its latest cached snapshots immediately.
 """
@@ -41,6 +41,8 @@ class RosBridgeClient:
         self._task: asyncio.Task | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._stopping = False
+        self._pending: dict[str, asyncio.Future] = {}
+        self._rpc_seq = 0
 
     @property
     def connected(self) -> bool:
@@ -69,6 +71,7 @@ class RosBridgeClient:
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
+        self._fail_pending()
 
     async def send_json(self, message: dict) -> bool:
         writer = self._writer
@@ -81,6 +84,67 @@ class RosBridgeClient:
             return True
         except (ConnectionError, OSError):
             return False
+
+    @staticmethod
+    def _unavailable_result(method: str = "", request_id: str = "",
+                            message: str = "ROS bridge unavailable") -> dict:
+        return {
+            "type": "rpc_result",
+            "request_id": request_id,
+            "method": method,
+            "ok": False,
+            "success": False,
+            "unavailable": True,
+            "code": 22,
+            "message": message,
+        }
+
+    def _fail_pending(self) -> None:
+        pending, self._pending = self._pending, {}
+        for future in pending.values():
+            if not future.done():
+                future.set_result(self._unavailable_result())
+
+    async def rpc(self, method: str, params: dict | None = None, *,
+                  timeout_s: float = 3.0) -> dict:
+        """Send one request-id-correlated RPC and await the bridge reply."""
+        writer = self._writer
+        if writer is None:
+            return self._unavailable_result(method)
+        self._rpc_seq += 1
+        request_id = f"{self._rpc_seq:08x}"
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        self._pending[request_id] = future
+        message = {
+            "type": "rpc",
+            "request_id": request_id,
+            "method": method,
+            "params": dict(params or {}),
+        }
+        sent = await self.send_json(message)
+        if not sent:
+            self._pending.pop(request_id, None)
+            if not future.done():
+                future.cancel()
+            return self._unavailable_result(method, request_id=request_id)
+        try:
+            return await asyncio.wait_for(future, timeout=max(0.05, float(timeout_s)))
+        except asyncio.TimeoutError:
+            self._pending.pop(request_id, None)
+            return {
+                "type": "rpc_result",
+                "request_id": request_id,
+                "method": method,
+                "ok": False,
+                "success": False,
+                "timeout": True,
+                "code": 6,
+                "message": f"{method} RPC timed out",
+            }
+        except asyncio.CancelledError:
+            self._pending.pop(request_id, None)
+            raise
 
     async def _run(self) -> None:
         while not self._stopping:
@@ -114,6 +178,7 @@ class RosBridgeClient:
                     await writer.wait_closed()
                 except Exception:
                     pass
+                self._fail_pending()
             await self._sleep()
 
     async def _sleep(self) -> None:
@@ -140,6 +205,12 @@ class RosBridgeClient:
                 result = self._on_status(message)
                 if inspect.isawaitable(result):
                     await result
+            return
+        if message.get("type") == "rpc_result":
+            request_id = str(message.get("request_id") or "")
+            future = self._pending.pop(request_id, None)
+            if future is not None and not future.done():
+                future.set_result(message)
             return
         if self._on_message is not None:
             result = self._on_message(message)

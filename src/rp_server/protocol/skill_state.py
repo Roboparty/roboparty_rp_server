@@ -59,6 +59,9 @@ class SkillStateService:
         self._raw: dict = {}
         self._has_status = False
         self._last_received: Optional[float] = None
+        # Stale-timeout detection is part of the reconnect/stale ticket; the
+        # field is consumed by skill gates and may be set there.
+        self.stale = False
 
     def attach(self, broadcast) -> None:
         self._broadcast = broadcast
@@ -67,11 +70,6 @@ class SkillStateService:
     def last_received_at(self) -> Optional[float]:
         """Clock reading of the latest robot snapshot; None before any status."""
         return self._last_received
-
-    @property
-    def stale(self) -> bool:
-        # Stale-timeout detection is part of the reconnect/stale ticket.
-        return False
 
     def _allowed_ids(self) -> set[str]:
         catalog = self._catalog
@@ -87,16 +85,10 @@ class SkillStateService:
         except TypeError:
             return set()
 
-    def _build(self) -> skill_pb2.SkillState:
-        allowed = self._allowed_ids()
-        raw = self._raw
-
-        selected = str(raw.get("selected_entry") or "")
-        active = str(raw.get("active_entry") or "")
-
+    def _executable_entries(self, allowed: set[str]) -> list[str]:
         executable: list[str] = []
         seen: set[str] = set()
-        entries = raw.get("executable_entries") or []
+        entries = self._raw.get("executable_entries") or []
         if isinstance(entries, (list, tuple)):
             for item in entries:
                 if not isinstance(item, str) or not item or item in seen:
@@ -105,6 +97,37 @@ class SkillStateService:
                     continue
                 seen.add(item)
                 executable.append(item)
+        return executable
+
+    def _filtered_entry(self, key: str, allowed: set[str]) -> str:
+        entry = str(self._raw.get(key) or "")
+        return entry if entry in allowed else ""
+
+    @property
+    def state_name(self) -> str:
+        return str(self._raw.get("state") or "")
+
+    @property
+    def resetting(self) -> bool:
+        return _as_bool(self._raw.get("resetting", False))
+
+    @property
+    def selected_skill_id(self) -> str:
+        return self._filtered_entry("selected_entry", self._allowed_ids())
+
+    @property
+    def active_skill_id(self) -> str:
+        return self._filtered_entry("active_entry", self._allowed_ids())
+
+    @property
+    def executable_skill_ids(self) -> list[str]:
+        return self._executable_entries(self._allowed_ids())
+
+    def _build(self) -> skill_pb2.SkillState:
+        allowed = self._allowed_ids()
+        raw = self._raw
+        selected = str(raw.get("selected_entry") or "")
+        active = str(raw.get("active_entry") or "")
 
         return skill_pb2.SkillState(
             timestamp_ms=_as_int(raw.get("timestamp_ms")),
@@ -114,9 +137,9 @@ class SkillStateService:
             active_skill=active if active in allowed else "",
             switch_pending=_as_bool(raw.get("switch_pending", False)),
             playback_progress=_as_float(raw.get("playback_progress", 0.0)),
-            executable_skills=executable,
+            executable_skills=self._executable_entries(allowed),
             can_return=_as_bool(raw.get("can_return", False)),
-            stale=self.stale,
+            stale=bool(self.stale),
         )
 
     def snapshot(self) -> Envelope:

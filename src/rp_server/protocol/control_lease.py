@@ -161,7 +161,7 @@ class ControlLease:
             logger.info("control stop cleared", extra={"event_type": "lease"})
             return self.status("cleared")
 
-    async def dispatch(self, session, env, authorize=None):
+    async def dispatch(self, session, env, authorize=None, suppress=None):
         async with self._lock:
             await self._expire()
             if authorize:
@@ -174,6 +174,14 @@ class ControlLease:
                       else [env.joystick.value] if body == "joystick" else [])
             if not all(math.isfinite(value) for value in values):
                 raise ControlError("INVALID_INPUT", "control values must be finite")
+            if (suppress is not None and body in ("control", "joystick", "button")
+                    and suppress()):
+                # An active motion skill owns the robot: ignore ordinary input
+                # without forwarding or acking, but keep the lease/freshness
+                # bookkeeping alive so heartbeats and the abort path keep working.
+                self.deadline = self.now() + self.ttl_s
+                self.last_input = self.now()
+                return []
             result = await self.handler.handle(env)
             self.deadline = self.now() + self.ttl_s
             if body in ("control", "joystick", "button"):

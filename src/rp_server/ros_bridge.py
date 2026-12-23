@@ -306,7 +306,10 @@ class UnixLineBridge:
                 replays = list(self._replays.values()) + list(self._history)
             self._selector.register(conn, selectors.EVENT_READ, "client")
             for message in replays:
-                self._send_json(conn, message)
+                # Mark replays without mutating the stored snapshot/history.
+                replay = dict(message)
+                replay["replayed"] = True
+                self._send_json(conn, replay)
 
     def _flush_outbox(self):
         while True:

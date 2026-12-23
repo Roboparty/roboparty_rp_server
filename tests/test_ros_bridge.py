@@ -125,14 +125,15 @@ def test_unix_bridge_replays_latest_status_alongside_catalog(tmp_path):
     bridge.start()
     try:
         with _connect(path) as client:
-            assert _recv_json(client) == first
+            assert _recv_json(client) == {**first, "replayed": True}
             # Heartbeat and change messages are both forwarded, while replay
-            # keeps only the newest snapshot.
+            # keeps only the newest snapshot. Live broadcasts are not marked.
             second = encode_status(_status(playback_progress=1.0))
             bridge.publish(second, replay=True)
             assert _recv_json(client) == second
         with _connect(path) as client:
-            assert _recv_json(client) == second
+            assert _recv_json(client) == {**second, "replayed": True}
+        assert "replayed" not in second
     finally:
         bridge.stop()
 
@@ -145,7 +146,7 @@ def test_unix_bridge_replays_latest_catalog_and_survives_reconnect(tmp_path):
     bridge.start()
     try:
         with _connect(path) as client:
-            assert _recv_json(client) == first
+            assert _recv_json(client) == {**first, "replayed": True}
 
             second = encode_catalog(_catalog(
                 ("wave/motion/wave", "motion", "wave", []),
@@ -156,7 +157,8 @@ def test_unix_bridge_replays_latest_catalog_and_survives_reconnect(tmp_path):
 
         # Reconnect: the cached latest snapshot is replayed without new ROS data.
         with _connect(path) as client:
-            assert _recv_json(client) == second
+            assert _recv_json(client) == {**second, "replayed": True}
+        assert "replayed" not in second
     finally:
         bridge.stop()
     assert not path.exists()
@@ -288,11 +290,14 @@ def test_unix_bridge_replays_event_history_on_new_connection(tmp_path):
         with _connect(path) as client:
             received = _recv_jsons(client, len(events))
         assert [item["code"] for item in received] == [0, 1, 2]
+        assert all(item["replayed"] is True for item in received)
         bridge.publish(encode_event(_event(code=3, message="e3")), history=32)
         with _connect(path) as client:
             replayed = _recv_jsons(client, 4)
         # Reconnect replays the bounded history (oldest first), not just the last.
         assert [item["code"] for item in replayed] == [0, 1, 2, 3]
+        assert all(item["replayed"] is True for item in replayed)
+        assert all("replayed" not in event for event in events)
     finally:
         bridge.stop()
 

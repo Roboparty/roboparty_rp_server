@@ -159,19 +159,61 @@ async def test_skill_state_stale_timeout_and_bridge_loss_with_injected_clock():
     assert await service.check_stale() is False
     assert len(broadcasts) == count
 
-    # A fresh robot snapshot clears stale and is broadcast immediately.
+    # Replayed bridge snapshots still update the visible snapshot and broadcast,
+    # but cannot refresh the heartbeat clock or clear stale.
+    now[0] = 101.05
+    await service.update_status(_raw_status(playback_progress=0.25,
+                                            replayed=True))
+    assert service.stale is True
+    assert service.last_received_at == 100.0
+    assert broadcasts[-1].skill_state.stale is True
+    assert broadcasts[-1].skill_state.playback_progress == pytest.approx(0.25)
+
+    # A fresh live robot snapshot clears stale and is broadcast immediately.
+    now[0] = 101.5
     await service.update_status(_raw_status(playback_progress=0.5))
     assert service.stale is False
+    assert service.last_received_at == 101.5
     assert broadcasts[-1].skill_state.stale is False
 
-    # Losing the bridge marks stale; reconnecting waits for a status snapshot.
+    # Losing the bridge marks stale; reconnecting waits for a live status.
     assert await service.set_bridge_available(False) is True
     assert service.stale is True
     assert broadcasts[-1].skill_state.stale is True
     assert await service.set_bridge_available(True) is False
     assert service.stale is True
+    await service.update_status(_raw_status(replayed=True))
+    assert service.stale is True
+    assert broadcasts[-1].skill_state.stale is True
     await service.update_status(_raw_status())
     assert service.stale is False
+
+
+@pytest.mark.asyncio
+async def test_replay_only_status_expires_stale_without_live_heartbeat():
+    now = [10.0]
+    broadcasts = []
+
+    async def broadcast(env):
+        broadcasts.append(env)
+
+    service = SkillStateService(catalog=SkillCatalogService(),
+                                broadcast=broadcast, clock=lambda: now[0],
+                                stale_timeout_s=1.0)
+    await service.update_status(_raw_status(replayed=True))
+    # The replayed snapshot is visible, but it is not a live heartbeat.
+    assert service.last_received_at is None
+    assert service.stale is False
+    assert service.snapshot().skill_state.state == "inference"
+    assert broadcasts[-1].skill_state.state == "inference"
+
+    now[0] = 10.9
+    assert await service.check_stale() is False
+    assert service.stale is False
+    now[0] = 11.0
+    assert await service.check_stale() is True
+    assert service.stale is True
+    assert broadcasts[-1].skill_state.stale is True
 
 
 @pytest.mark.asyncio
@@ -543,6 +585,21 @@ def test_bridge_disconnect_stales_and_reconnect_restores_catalog_and_state(
                                 for e in env.skill_catalog.entries))
             assert [e.id for e in restored_catalog.skill_catalog.entries] == [
                 "wave/motion/wave", "reach/motion/reach"]
+            # Reconnecting replays the cached status (visible snapshot), but it
+            # is not a live heartbeat: stale stays true until a live status.
+            replayed_state = recv_body_until(
+                ws, "skill_state",
+                lambda env: env.skill_state.state == "inference"
+                and env.skill_state.stale
+                and env.skill_state.active_skill == "reach/motion/reach")
+            assert replayed_state.skill_state.playback_progress == pytest.approx(0.7)
+
+            second.publish(_raw_status(
+                active_entry="reach/motion/reach",
+                playback_progress=0.7,
+                can_return=True,
+                executable_entries=["wave/motion/wave", "reach/motion/reach"],
+            ))
             restored_state = recv_body_until(
                 ws, "skill_state",
                 lambda env: env.skill_state.state == "inference"

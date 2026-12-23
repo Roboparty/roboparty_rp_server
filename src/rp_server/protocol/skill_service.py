@@ -234,7 +234,9 @@ class SkillService:
                 return reject(CODE_NOT_EXECUTABLE,
                               f"skill is not executable right now: {skill_id}")
 
-            previous_selected = self._state.selected_skill_id
+            # Restore the robot's raw selection too: the default selection is
+            # often a non-motion entry filtered out of SkillState.
+            previous_selected = self._state.selected_entry_raw
             select_result = await self._rpc("select_policy", {"name": skill_id})
             failure = self._rpc_failure(select_result)
             if failure is not None:

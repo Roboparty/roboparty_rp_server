@@ -436,6 +436,35 @@ def test_ws_execute_play_failure_restores_previous_selection_without_return(app)
         assert all(method != "return_to_initial" for method, _ in calls)
 
 
+def test_ws_execute_play_failure_restores_non_motion_original_selection(app):
+    def handler(method, params):
+        if method == "play_selected":
+            return {"ok": True, "success": False, "code": 0,
+                    "message": "play busy"}
+        return {"ok": True, "success": True, "code": 0, "message": "ok"}
+
+    rpc, calls = fake_rpc(handler)
+    app.state.ros_bridge.rpc = rpc
+    private, key_id = pair(app)
+    with TestClient(app) as client, connect(client) as ws:
+        authenticate(ws, private, key_id)
+        recv_body(ws, "conn")
+        acquire(ws)
+        # The default selection is often a non-motion entry filtered out of
+        # SkillState, but play failure must still restore that original name.
+        configure_state(client, app, selected="default")
+        result = execute(ws, "req-play-fail-non-motion", "wave/motion/wave")
+        assert result.accepted is False
+        assert result.code == 1
+        assert result.message == "play busy"
+        assert calls == [
+            ("select_policy", {"name": "wave/motion/wave"}),
+            ("play_selected", {}),
+            ("select_policy", {"name": "default"}),
+        ]
+        assert all(method != "return_to_initial" for method, _ in calls)
+
+
 def test_ws_execute_timeout_and_bridge_unavailable_codes(app):
     def handler(method, params):
         if params.get("name") == "dance0/motion/dance0":
@@ -682,13 +711,14 @@ def test_ws_skill_execute_over_real_unix_bridge_socket(tmp_path, monkeypatch):
         SimpleNamespace(name="wave/motion/wave", kind="motion",
                         policy="wave", shortcuts=[]),
     ])), replay=True)
-    bridge.publish(encode_status(SimpleNamespace(
+    status_msg = encode_status(SimpleNamespace(
         stamp=SimpleNamespace(sec=2, nanosec=0),
         state="inference", resetting=False, active_policy="wave",
         active_entry="", selected_entry="wave/motion/wave",
         switch_pending=False, playback_progress=0.0,
         executable_entries=["wave/motion/wave"], can_return=False,
-    )), replay=True)
+    ))
+    bridge.publish(status_msg, replay=True)
     bridge.start()
     app = create_app({
         "server": {"mock": True},
@@ -709,9 +739,12 @@ def test_ws_skill_execute_over_real_unix_bridge_socket(tmp_path, monkeypatch):
     try:
         with TestClient(app) as client, connect(client) as ws:
             wait_connected(client, app)
+            # Replayed status is not a live heartbeat; publish one live frame.
+            bridge.publish(status_msg)
             deadline = time.monotonic() + 2.0
             while (not app.state.skills.allowed_ids
-                   or app.state.skill_state.state_name != "inference"):
+                   or app.state.skill_state.state_name != "inference"
+                   or app.state.skill_state.last_received_at is None):
                 assert time.monotonic() < deadline
                 client.portal.call(asyncio.sleep, 0.02)
             authenticate(ws, private, key_id)

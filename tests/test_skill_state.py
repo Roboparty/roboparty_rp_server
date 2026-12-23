@@ -104,6 +104,8 @@ def test_skill_state_service_filters_to_allowed_motion_and_passes_robot_values()
         assert state.active_skill == ""
         assert state.executable_skills == []
         assert state.playback_progress == pytest.approx(0.42)
+        # Raw robot selection stays available internally for restore.
+        assert service.selected_entry_raw == "default/latent/foo"
 
     asyncio.run(run())
 
@@ -156,6 +158,7 @@ async def test_ros_bridge_client_receives_status_and_replays_after_reconnect(tmp
 
         await wait_for_count(1)
         assert received[0]["playback_progress"] == 0.5
+        assert received[0]["replayed"] is True
 
         server.stop()
         second = UnixLineBridge(str(path))
@@ -176,6 +179,23 @@ async def test_ros_bridge_client_receives_status_and_replays_after_reconnect(tmp
         try:
             await wait_for_count(2)
             assert received[-1]["playback_progress"] == 1.0
+            assert received[-1]["replayed"] is True
+            live = encode_status(SimpleNamespace(
+                stamp=SimpleNamespace(sec=3, nanosec=0),
+                state="inference",
+                resetting=False,
+                active_policy="wave",
+                active_entry="wave/motion/wave",
+                selected_entry="wave/motion/wave",
+                switch_pending=False,
+                playback_progress=0.75,
+                executable_entries=["wave/motion/wave"],
+                can_return=True,
+            ))
+            second.publish(live)
+            await wait_for_count(3)
+            assert received[-1]["playback_progress"] == 0.75
+            assert "replayed" not in received[-1]
         finally:
             second.stop()
     finally:

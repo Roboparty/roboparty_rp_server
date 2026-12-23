@@ -126,7 +126,8 @@ class SkillStateService:
         if self._bridge_down:
             expired = True
         else:
-            reference = self._last_received if self._has_status else self._started_at
+            reference = (self._last_received
+                         if self._last_received is not None else self._started_at)
             expired = reference is not None and (
                 now - reference >= self._stale_timeout_s)
         if expired:
@@ -202,6 +203,11 @@ class SkillStateService:
         return self._filtered_entry("selected_entry", self._allowed_ids())
 
     @property
+    def selected_entry_raw(self) -> str:
+        """Robot's original selected_entry (may be a non-motion entry)."""
+        return str(self._raw.get("selected_entry") or "")
+
+    @property
     def active_skill_id(self) -> str:
         return self._filtered_entry("active_entry", self._allowed_ids())
 
@@ -235,14 +241,22 @@ class SkillStateService:
         return env
 
     async def update_status(self, raw) -> bool:
-        """Replace the cached robot snapshot and broadcast the projected state."""
+        """Replace the cached robot snapshot and broadcast the projected state.
+
+        Replayed bridge snapshots (``replayed: true``) are shown to clients but
+        do not prove a fresh robot heartbeat: they neither refresh
+        ``last_received`` nor clear stale/bridge-down. Only live status snapshots
+        clear stale.
+        """
         if not isinstance(raw, dict):
             return False
+        replayed = bool(raw.get("replayed", False))
         self._raw = dict(raw)
         self._has_status = True
-        self._last_received = self._clock()
-        self._bridge_down = False
-        self._stale = False
-        self._stale_source = "none"
+        if not replayed:
+            self._last_received = self._clock()
+            self._bridge_down = False
+            self._stale = False
+            self._stale_source = "none"
         await self._broadcast_current()
         return True

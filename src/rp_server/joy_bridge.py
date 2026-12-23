@@ -39,12 +39,8 @@ BTN_ORDER = ("a", "b", "x", "y", "lb", "rb", "ltb", "rtb",
              "du", "dd", "dl", "dr")
 EXTRA_BTNS = 16
 
-# rp_server sends one datagram per axis/button change, so a single app frame
-# arrives as a burst of up to ~18 packets. Wait this long for the burst to
-# finish, then publish one coherent frame.
-BURST_GAP_S = 0.001
 # Idle poll so the rx thread can notice stop() on Linux, where close() does
-# not reliably interrupt a blocked recvfrom in another thread. A datagram
+# not reliably interrupt a blocked select() in another thread. A datagram
 # still wakes the thread immediately, so this costs no latency.
 RX_IDLE_TIMEOUT_S = 0.2
 # A dying rx thread is respawned, but no faster than this, and the caller is
@@ -97,7 +93,7 @@ class JoyBridge(Node):
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind(("127.0.0.1", port))
-        self._sock.settimeout(RX_IDLE_TIMEOUT_S)
+        self._sock.setblocking(False)
         self._stop = threading.Event()
         # None until the first packet: silence only means "stop holding the
         # last command" after a session actually existed.
@@ -264,26 +260,28 @@ class JoyBridge(Node):
         elif value > 0:
             self._pad_buttons[_index(high, BTN_ORDER, len(BTN_ORDER))] = 1
 
-    def _rx_loop(self):
-        """Block on the socket; publish once per burst instead of every 20 ms."""
+    def _drain(self):
+        """Apply what is already queued; the newest frame wins."""
         while not self._stop.is_set():
             try:
-                self._apply(self._sock.recv(65535))
-            except socket.timeout:
-                continue
-            except OSError:
+                data = self._sock.recv(65535)
+            except BlockingIOError:  # empty queue
                 return
+            # Other errors are fatal: the watchdog restarts the thread.
+            self._apply(data)
             self._last_rx = time.monotonic()
-            # Let the rest of this burst land before publishing.
-            self._sock.settimeout(BURST_GAP_S)
+
+    def _rx_loop(self):
+        """Block on the socket; publish on arrival instead of every 20 ms."""
+        while not self._stop.is_set():
             try:
-                while not self._stop.is_set():
-                    self._apply(self._sock.recv(65535))
-                    self._last_rx = time.monotonic()
-            except (socket.timeout, OSError):
-                pass
-            finally:
-                self._sock.settimeout(RX_IDLE_TIMEOUT_S)
+                ready, _, _ = select.select(
+                    [self._sock], [], [], RX_IDLE_TIMEOUT_S)
+            except (OSError, ValueError):  # closed under us by stop()
+                return
+            if not ready:
+                continue
+            self._drain()
             self._stale = False
             if self._route == "app":
                 self._publish()

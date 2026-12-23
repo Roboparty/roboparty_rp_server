@@ -10,6 +10,7 @@ No /dev/input (uinput) device is created anymore.
 """
 
 import logging
+from typing import Mapping, Optional
 
 logger = logging.getLogger("rp_server.joy")
 
@@ -36,10 +37,8 @@ class DisabledJoyDriver:
     def device_path(self) -> str:
         return ""
 
-    def set_button(self, name: str, state: str) -> None:
-        pass
-
-    def set_axis(self, name: str, value: float) -> None:
+    def send(self, axes: Optional[Mapping[str, float]] = None,
+             buttons: Optional[Mapping[str, str]] = None) -> None:
         pass
 
     def reset(self) -> None:

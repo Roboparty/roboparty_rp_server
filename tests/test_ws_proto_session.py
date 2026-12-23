@@ -150,9 +150,7 @@ def test_ws_applies_the_control_frame(app):
         ws.send_json({"type": "heartbeat"})
         recv(ws, "heartbeat")
 
-    joy.set_axis.assert_any_call("lx", 0.5)
-    joy.set_axis.assert_any_call("lt", -0.25)
-    joy.set_button.assert_any_call("a", "down")
+    joy.send.assert_called_once_with({"lx": 0.5, "lt": -0.25}, {"a": "down"})
 
 
 def test_ws_rejects_frames_before_authentication(app):
@@ -252,7 +250,9 @@ def test_ws_json_regression_after_the_auth_refactor(app):
                       "left_stick_x": 0.5, "btn_a": True})
         ws.send_json({"type": "heartbeat"})
         recv(ws, "heartbeat")
-        joy.set_axis.assert_any_call("lx", 0.5)
+        axes, buttons = joy.send.call_args.args
+        assert axes["lx"] == 0.5
+        assert buttons["a"] == "down"
 
         ws.send_json({"type": "stop", "status": "request", "request_id": "s1"})
         assert recv(ws, "stop")["status"] == "stopped"

@@ -669,8 +669,7 @@ def test_ws_active_skill_suppresses_control_until_cleared_and_keeps_stop(app):
         ws.send_bytes(button.SerializeToString())
         bodies = _drain_until_heartbeat(ws)
         assert "button_ack" not in bodies
-        joy.set_axis.assert_not_called()
-        joy.set_button.assert_not_called()
+        joy.send.assert_not_called()
 
         # Abort remains available while ordinary input is suppressed.
         result = abort(ws, "abort-active")
@@ -681,7 +680,7 @@ def test_ws_active_skill_suppresses_control_until_cleared_and_keeps_stop(app):
         frame2.control.axes.add(axis=1, value=0.5)
         ws.send_bytes(frame2.SerializeToString())
         _drain_until_heartbeat(ws)
-        joy.set_axis.assert_any_call("lx", 0.5)
+        joy.send.assert_any_call({"lx": 0.5}, {})
 
         # Independent software stop still works.
         stop = Envelope()

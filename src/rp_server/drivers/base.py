@@ -15,7 +15,7 @@ them. They are intentionally narrow — only what the upper layers actually use.
 
 from __future__ import annotations
 
-from typing import Iterable, Optional, Protocol, runtime_checkable
+from typing import Iterable, Mapping, Optional, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -92,10 +92,9 @@ class JoyDriverLike(RobotDriver, Protocol):
     def device_path(self) -> str:
         ...
 
-    def set_button(self, name: str, state: str) -> None:
-        ...
-
-    def set_axis(self, name: str, value: float) -> None:
+    def send(self, axes: Optional[Mapping[str, float]] = None,
+             buttons: Optional[Mapping[str, str]] = None) -> None:
+        """Merge one control frame and publish the whole state once."""
         ...
 
     def reset(self) -> None:

@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import socket
+from typing import Mapping, Optional
 
 logger = logging.getLogger("rp_server.joy_udp")
 
@@ -26,7 +27,7 @@ class UdpJoyDriver:
     def init(self) -> bool:
         try:
             self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._send()
+            self._write()
             logger.info("joy state -> udp://%s:%s", self._host, self._port)
             return True
         except OSError as exc:
@@ -50,27 +51,39 @@ class UdpJoyDriver:
     def device_path(self) -> str:
         return f"udp://{self._host}:{self._port}" if self._sock is not None else ""
 
-    def set_button(self, name: str, state: str):
+    def send(self, axes: Optional[Mapping[str, float]] = None,
+             buttons: Optional[Mapping[str, str]] = None):
+        """Merge one control frame and publish the whole state in one datagram.
+
+        Clients resend every field each frame, so sending per field would put
+        ~16 identical datagrams on the wire per frame.
+        """
+        for name, value in (axes or {}).items():
+            self._set_axis(name, value)
+        for name, state in (buttons or {}).items():
+            self._set_button(name, state)
+        # Empty frames publish too: the bridge reads them as liveness.
+        self._write()
+
+    def _set_button(self, name: str, state: str):
         self._buttons[name.lower().strip()] = (
             "down" if str(state).lower() == "down" else "up")
-        self._send()
 
-    def set_axis(self, name: str, value: float):
+    def _set_axis(self, name: str, value: float):
         try:
             clamped = max(-1.0, min(1.0, float(value)))
         except (TypeError, ValueError):
             return
         self._axes[name.lower().strip()] = clamped
-        self._send()
 
     def reset(self):
         for key in list(self._axes):
             self._axes[key] = 0.0
         for key in list(self._buttons):
             self._buttons[key] = "up"
-        self._send()
+        self._write()
 
-    def _send(self):
+    def _write(self):
         if self._sock is None:
             return
         payload = json.dumps(

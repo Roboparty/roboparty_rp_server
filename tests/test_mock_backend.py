@@ -86,9 +86,7 @@ def test_sensor_reads_and_joy_recording():
     assert bms.read()["voltage"] > 0
     assert joy.device_path.startswith("mock://")
 
-    joy.set_axis("lx", 0.5)
-    joy.set_axis("ly", -2.0)
-    joy.set_button("a", "down")
+    joy.send(axes={"lx": 0.5, "ly": -2.0}, buttons={"a": "down"})
     assert joy.axes == {"lx": 0.5, "ly": -1.0}
     assert joy.buttons == {"a": "down"}
     joy.reset()

@@ -14,6 +14,7 @@ import logging
 import math
 import time
 from dataclasses import dataclass
+from typing import Mapping, Optional
 
 logger = logging.getLogger("rp_server.mock")
 
@@ -260,11 +261,12 @@ class MockJoyDriver:
     def device_path(self) -> str:
         return self.DEVICE_PATH if self._ready else ""
 
-    def set_button(self, name: str, state: str) -> None:
-        self.buttons[name.lower()] = state.lower()
-
-    def set_axis(self, name: str, value: float) -> None:
-        self.axes[name.lower()] = max(-1.0, min(1.0, float(value)))
+    def send(self, axes: Optional[Mapping[str, float]] = None,
+             buttons: Optional[Mapping[str, str]] = None) -> None:
+        for name, value in (axes or {}).items():
+            self.axes[name.lower()] = max(-1.0, min(1.0, float(value)))
+        for name, state in (buttons or {}).items():
+            self.buttons[name.lower()] = str(state).lower()
 
     def reset(self) -> None:
         self.buttons.clear()

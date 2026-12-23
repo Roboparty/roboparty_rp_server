@@ -35,13 +35,13 @@ class FakeJoy:
     def __init__(self):
         self.buttons = []
         self.axes = []
+        self.sends = 0
         self.reset_count = 0
 
-    def set_button(self, name, state):
-        self.buttons.append((name, state))
-
-    def set_axis(self, name, value):
-        self.axes.append((name, value))
+    def send(self, axes=None, buttons=None):
+        self.sends += 1
+        self.axes.extend((axes or {}).items())
+        self.buttons.extend((buttons or {}).items())
 
     def reset(self):
         self.reset_count += 1
@@ -133,12 +133,16 @@ def test_joystick_and_control():
 
     joy2 = FakeJoy()
     ctrl = envelope_pb2.Envelope()
+    ctrl.control.axes.add(axis=commands_pb2.Axis.AXIS_LX, value=0.25)
     ctrl.control.axes.add(axis=commands_pb2.Axis.AXIS_RY, value=-1.0)
+    ctrl.control.buttons.add(button=commands_pb2.Button.BUTTON_A,
+                             state=commands_pb2.ButtonState.BUTTON_STATE_DOWN)
     ctrl.control.buttons.add(button=commands_pb2.Button.BUTTON_B,
                              state=commands_pb2.ButtonState.BUTTON_STATE_DOWN)
     assert _run(_handler(joy=joy2), ctrl) == []
-    assert joy2.axes == [("ry", -1.0)]
-    assert joy2.buttons == [("b", "down")]
+    assert joy2.axes == [("lx", 0.25), ("ry", -1.0)]
+    assert joy2.buttons == [("a", "down"), ("b", "down")]
+    assert joy2.sends == 1  # 一帧只发布一次
 
 
 def test_joystick_deadzone_and_clamp():

@@ -125,26 +125,35 @@ class CommandHandler:
         event = env.button
         name = button_name(event.button)
         if name:
-            self.joy.set_button(name, button_state_name(event.state))
+            self.joy.send(buttons={name: button_state_name(event.state)})
         return [self._wrap("button_ack", responses_pb2.ButtonAck(
             id=event.id, status=_RespStatus.RESPONSE_STATUS_OK))]
+
+    @staticmethod
+    def _axis_value(value: float) -> float:
+        v = float(value)
+        if -JOYSTICK_DEAD_ZONE < v < JOYSTICK_DEAD_ZONE:
+            v = 0.0
+        return max(-1.0, min(1.0, v))
 
     def _apply_joystick(self, axis: int, value: float):
         name = axis_name(axis)
         if not name:
             return
-        v = float(value)
-        if -JOYSTICK_DEAD_ZONE < v < JOYSTICK_DEAD_ZONE:
-            v = 0.0
-        self.joy.set_axis(name, max(-1.0, min(1.0, v)))
+        self.joy.send(axes={name: self._axis_value(value)})
 
     def _control(self, env: Envelope):
+        axes = {}
         for axis in env.control.axes:
-            self._apply_joystick(axis.axis, axis.value)
+            name = axis_name(axis.axis)
+            if name:
+                axes[name] = self._axis_value(axis.value)
+        buttons = {}
         for event in env.control.buttons:
             name = button_name(event.button)
             if name:
-                self.joy.set_button(name, button_state_name(event.state))
+                buttons[name] = button_state_name(event.state)
+        self.joy.send(axes, buttons)
 
     async def _policy(self, env: Envelope) -> list[Envelope]:
         cmd = env.policy_command

@@ -50,12 +50,14 @@ class SkillCatalogService:
         ))
         return env
 
-    async def update_catalog(self, raw_entries) -> bool:
+    async def update_catalog(self, raw_entries, *, force: bool = False) -> bool:
         """Replace the cached catalog from bridge entries; broadcast on change.
 
         Accepts the bridge JSON shape (``{"id", "kind"}`` dicts). Invalid items
         and non-motion kinds are ignored. Returns True when the exposed catalog
-        changed.
+        changed. ``force=True`` re-broadcasts the snapshot even when entries are
+        identical, so an inference restart that republishes /policy_catalog
+        still refreshes connected pads.
         """
         if not isinstance(raw_entries, list):
             return False
@@ -70,14 +72,24 @@ class SkillCatalogService:
                 continue
             seen.add(entry_id)
             filtered.append((entry_id, kind))
-        if filtered == self._entries:
+        changed = filtered != self._entries
+        if not changed and not force:
             return False
         self._entries = filtered
-        logger.info("skill catalog updated: %d motion entries", len(filtered),
-                    extra={"event_type": "skill"})
+        if changed:
+            logger.info("skill catalog updated: %d motion entries", len(filtered),
+                        extra={"event_type": "skill"})
         if self._broadcast is not None:
             try:
                 await self._broadcast(self.snapshot())
             except Exception as exc:
                 logger.warning("skill catalog broadcast failed: %s", exc)
-        return True
+        return changed
+
+    async def republish(self) -> None:
+        """Broadcast the current catalog snapshot (e.g. after bridge reconnect)."""
+        if self._broadcast is not None:
+            try:
+                await self._broadcast(self.snapshot())
+            except Exception as exc:
+                logger.warning("skill catalog broadcast failed: %s", exc)

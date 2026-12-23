@@ -5,6 +5,7 @@
 
 import json
 import socket
+import threading
 import time
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ from rp_server.ros_bridge import (
     UnixLineBridge,
     attach_node,
     encode_catalog,
+    encode_event,
     encode_imu,
     encode_status,
 )
@@ -40,6 +42,19 @@ def _recv_json(sock):
         assert chunk, "bridge closed before sending a line"
         data += chunk
     return json.loads(data.split(b"\n", 1)[0])
+
+
+def _recv_jsons(sock, count):
+    data = b""
+    messages = []
+    while len(messages) < count:
+        chunk = sock.recv(4096)
+        assert chunk, "bridge closed before sending a line"
+        data += chunk
+        while b"\n" in data and len(messages) < count:
+            line, data = data.split(b"\n", 1)
+            messages.append(json.loads(line))
+    return messages
 
 
 def _wait_for(predicate, timeout=2.0):
@@ -172,7 +187,7 @@ def test_unix_bridge_line_protocol_and_invalid_input(tmp_path):
         bridge.stop()
 
 
-def test_attach_node_wires_catalog_status_and_imu_with_injected_types_and_qos():
+def test_attach_node_wires_catalog_status_event_and_imu_with_injected_types_and_qos():
     class FakeNode:
         def __init__(self):
             self.subscriptions = []
@@ -181,19 +196,24 @@ def test_attach_node_wires_catalog_status_and_imu_with_injected_types_and_qos():
             self.subscriptions.append((msg_type, topic, callback, qos))
 
     node = FakeNode()
-    bridge = SimpleNamespace(published=[], publish=lambda msg, replay=False:
-                             bridge.published.append((msg, replay)))
+    bridge = SimpleNamespace(published=[],
+                             publish=lambda msg, replay=False, history=0:
+                             bridge.published.append((msg, replay, history)))
     sent_imu = []
     controller = BridgeController(bridge, send_imu=sent_imu.append)
-    catalog_type, status_type, imu_type = object(), object(), object()
-    catalog_qos, status_qos, imu_qos = object(), object(), object()
+    catalog_type, status_type, event_type, imu_type = (
+        object(), object(), object(), object())
+    catalog_qos, status_qos, event_qos, imu_qos = (
+        object(), object(), object(), object())
     attach_node(node, controller, catalog_type=catalog_type, status_type=status_type,
                 imu_type=imu_type, catalog_qos=catalog_qos,
-                status_qos=status_qos, imu_qos=imu_qos)
+                status_qos=status_qos, imu_qos=imu_qos,
+                event_type=event_type, event_qos=event_qos)
 
     assert [(item[0], item[1], item[3]) for item in node.subscriptions] == [
         (catalog_type, "/policy_catalog", catalog_qos),
         (status_type, "/robot_status", status_qos),
+        (event_type, "/robot_events", event_qos),
         (imu_type, "/imu", imu_qos),
     ]
 
@@ -208,7 +228,12 @@ def test_attach_node_wires_catalog_status_and_imu_with_injected_types_and_qos():
     assert bridge.published[1][0]["type"] == "status"
     assert bridge.published[1][0]["playback_progress"] == 0.25
 
-    imu_cb = node.subscriptions[2][2]
+    event_cb = node.subscriptions[2][2]
+    event_cb(_event())
+    assert bridge.published[2][0]["type"] == "event"
+    assert bridge.published[2][2] == 32
+
+    imu_cb = node.subscriptions[3][2]
     msg = SimpleNamespace(
         orientation=SimpleNamespace(x=0, y=0, z=0.6, w=0.8),
         angular_velocity=SimpleNamespace(x=-1, y=0, z=2),
@@ -219,3 +244,98 @@ def test_attach_node_wires_catalog_status_and_imu_with_injected_types_and_qos():
     decoded = json.loads(encode_imu(msg))
     assert payload["quat"] == decoded["quat"] == [0.8, 0, 0, 0.6]
     assert payload["ang_vel"] == decoded["ang_vel"] == [-1, 0, 2]
+
+
+def _event(**overrides):
+    values = dict(
+        stamp=SimpleNamespace(sec=10, nanosec=250_000_000),
+        operation="play_selected",
+        outcome="failed",
+        final_result=True,
+        code=2,
+        message="busy",
+        state="inference",
+        joints=["left_hip"],
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_event_encoding_forwards_raw_operation_result_and_joints():
+    payload = encode_event(_event())
+    assert payload == {
+        "type": "event",
+        "operation": "play_selected",
+        "outcome": "failed",
+        "final_result": True,
+        "code": 2,
+        "message": "busy",
+        "state": "inference",
+        "timestamp_ms": 10_250,
+        "joints": ["left_hip"],
+    }
+
+
+def test_unix_bridge_replays_event_history_on_new_connection(tmp_path):
+    path = tmp_path / "bridge.sock"
+    bridge = UnixLineBridge(str(path))
+    events = [encode_event(_event(code=index, message=f"e{index}"))
+              for index in range(3)]
+    for event in events:
+        bridge.publish(event, history=32)
+    bridge.start()
+    try:
+        with _connect(path) as client:
+            received = _recv_jsons(client, len(events))
+        assert [item["code"] for item in received] == [0, 1, 2]
+        bridge.publish(encode_event(_event(code=3, message="e3")), history=32)
+        with _connect(path) as client:
+            replayed = _recv_jsons(client, 4)
+        # Reconnect replays the bounded history (oldest first), not just the last.
+        assert [item["code"] for item in replayed] == [0, 1, 2, 3]
+    finally:
+        bridge.stop()
+
+
+def test_unix_bridge_replay_and_concurrent_publish_are_ordered_without_duplicates(
+        tmp_path):
+    path = tmp_path / "bridge.sock"
+    bridge = UnixLineBridge(str(path))
+    bridge.publish(encode_status(_status(
+        stamp=SimpleNamespace(sec=0, nanosec=0))), replay=True)
+    bridge.start()
+    stop = threading.Event()
+
+    def publisher():
+        for index in range(1, 60):
+            if stop.is_set():
+                return
+            bridge.publish(encode_status(_status(
+                stamp=SimpleNamespace(sec=index, nanosec=0))), replay=True)
+            time.sleep(0.001)
+
+    thread = threading.Thread(target=publisher)
+    thread.start()
+    try:
+        for _ in range(4):
+            with _connect(path) as client:
+                client.settimeout(0.05)
+                data = b""
+                timestamps = []
+                while True:
+                    try:
+                        chunk = client.recv(4096)
+                    except socket.timeout:
+                        break
+                    assert chunk
+                    data += chunk
+                    while b"\n" in data:
+                        line, data = data.split(b"\n", 1)
+                        timestamps.append(json.loads(line)["timestamp_ms"])
+                assert timestamps == sorted(timestamps)
+                assert len(timestamps) == len(set(timestamps))
+                assert timestamps
+    finally:
+        stop.set()
+        thread.join(timeout=2.0)
+        bridge.stop()

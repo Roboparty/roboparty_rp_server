@@ -29,8 +29,10 @@ IMU_ADDRESS = ("127.0.0.1", int(os.environ.get("RP_IMU_UDP_PORT", "9124")))
 IMU_SENDER = "ros:/imu"
 CATALOG_TOPIC = "/policy_catalog"
 STATUS_TOPIC = "/robot_status"
+EVENT_TOPIC = "/robot_events"
 IMU_TOPIC = "/imu"
 MAX_LINE_BYTES = 1 << 20
+MAX_EVENT_HISTORY = 32
 
 
 def encode_imu(msg) -> bytes:
@@ -85,14 +87,48 @@ def encode_status(msg) -> dict:
     }
 
 
+def encode_event(msg) -> dict:
+    """Normalize a ROS RobotEvent message into the bridge JSON shape.
+
+    The raw event is forwarded as-is; rp_server filters operations and maps it
+    into ``SkillEvent``. ``joints`` stays on the bridge line for diagnostics.
+    """
+    stamp = getattr(msg, "stamp", None)
+    sec = int(getattr(stamp, "sec", 0) or 0)
+    nanosec = int(getattr(stamp, "nanosec", 0) or 0)
+    try:
+        code = int(getattr(msg, "code", 0) or 0)
+    except (TypeError, ValueError):
+        code = 0
+    joints = getattr(msg, "joints", None) or []
+    return {
+        "type": "event",
+        "operation": str(getattr(msg, "operation", "") or ""),
+        "outcome": str(getattr(msg, "outcome", "") or ""),
+        "final_result": bool(getattr(msg, "final_result", False)),
+        "code": code,
+        "message": str(getattr(msg, "message", "") or ""),
+        "state": str(getattr(msg, "state", "") or ""),
+        "timestamp_ms": sec * 1000 + nanosec // 1_000_000,
+        "joints": [str(item) for item in joints],
+    }
+
+
 class UnixLineBridge:
     """Threaded newline-delimited JSON server on a local Unix socket.
 
     ``publish(message, replay=True)`` stores the latest snapshot by message type
-    and broadcasts it to every connected client. New connections receive all
-    stored snapshots immediately. Inbound RPC lines are handed to ``on_message``:
-    it may return a dict reply immediately or accept a second ``reply`` callback
-    for asynchronous responses (sent only to that client, thread-safely).
+    and broadcasts it to every connected client; ``history=N`` additionally
+    keeps the last N messages for transient_local-style replay. New connections
+    receive the stored snapshots and history immediately. Inbound RPC lines are
+    handed to ``on_message``: it may return a dict reply immediately or accept a
+    second ``reply`` callback for asynchronous responses (sent only to that
+    client, thread-safely).
+
+    Broadcasts and connection replays are ordered by a publish sequence: a new
+    client's replay baseline is captured atomically with its stored snapshots,
+    so messages queued before accept are never duplicated or reordered relative
+    to the replay.
     """
 
     def __init__(self, path: str | None = None, *, on_message=None):
@@ -105,6 +141,9 @@ class UnixLineBridge:
         self._wake_w = None
         self._outbox: queue.SimpleQueue = queue.SimpleQueue()
         self._replays: dict[str, dict] = {}
+        self._history: list[dict] = []
+        self._seq = 0
+        self._client_floor: dict[socket.socket, int] = {}
         self._clients: dict[socket.socket, bytearray] = {}
         self._lock = threading.Lock()
         self._stopping = threading.Event()
@@ -162,6 +201,7 @@ class UnixLineBridge:
         for conn in list(self._clients):
             self._close_client(conn)
         self._clients.clear()
+        self._client_floor.clear()
         for sock in (self._wake_r, self._wake_w):
             if sock is not None:
                 try:
@@ -181,15 +221,23 @@ class UnixLineBridge:
         except OSError:
             pass
 
-    def publish(self, message: dict, *, replay: bool = False) -> None:
+    def publish(self, message: dict, *, replay: bool = False,
+                history: int = 0) -> None:
         if not isinstance(message, dict):
             return
-        if replay and message.get("type"):
-            with self._lock:
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
+            if replay and message.get("type"):
                 self._replays[str(message["type"])] = message
+            if history > 0:
+                self._history.append(message)
+                overflow = len(self._history) - int(history)
+                if overflow > 0:
+                    del self._history[:overflow]
         if self._listener is None:
             return
-        self._outbox.put((None, message))
+        self._outbox.put((seq, None, message))
         self._wake()
 
     def _reply_to(self, conn, message: dict) -> None:
@@ -197,7 +245,7 @@ class UnixLineBridge:
             return
         if self._listener is None:
             return
-        self._outbox.put((conn, message))
+        self._outbox.put((None, conn, message))
         self._wake()
 
     def _wake(self):
@@ -249,17 +297,21 @@ class UnixLineBridge:
             except OSError:
                 return
             conn.settimeout(1.0)
-            self._clients[conn] = bytearray()
-            self._selector.register(conn, selectors.EVENT_READ, "client")
             with self._lock:
-                replays = list(self._replays.values())
+                self._clients[conn] = bytearray()
+                # Everything published up to this point is either in the replay
+                # we send now or stale history; skip its queued outbox copy for
+                # this client so replay and live broadcasts never interleave.
+                self._client_floor[conn] = self._seq
+                replays = list(self._replays.values()) + list(self._history)
+            self._selector.register(conn, selectors.EVENT_READ, "client")
             for message in replays:
                 self._send_json(conn, message)
 
     def _flush_outbox(self):
         while True:
             try:
-                target, message = self._outbox.get_nowait()
+                seq, target, message = self._outbox.get_nowait()
             except queue.Empty:
                 return
             if target is None:
@@ -269,6 +321,9 @@ class UnixLineBridge:
             else:
                 targets = []
             for conn in targets:
+                if target is None and seq is not None:
+                    if seq <= self._client_floor.get(conn, -1):
+                        continue
                 self._send_json(conn, message)
 
     def _send_json(self, conn, message: dict):
@@ -280,6 +335,7 @@ class UnixLineBridge:
 
     def _close_client(self, conn):
         self._clients.pop(conn, None)
+        self._client_floor.pop(conn, None)
         selector = self._selector
         if selector is not None:
             try:
@@ -462,6 +518,9 @@ class BridgeController:
     def on_status(self, msg):
         self.bridge.publish(encode_status(msg), replay=True)
 
+    def on_event(self, msg):
+        self.bridge.publish(encode_event(msg), history=MAX_EVENT_HISTORY)
+
     def on_imu(self, msg):
         if self._send_imu is not None:
             self._send_imu(encode_imu(msg))
@@ -508,12 +567,16 @@ class BridgeController:
 
 
 def attach_node(node, controller: BridgeController, *, catalog_type, status_type,
-                imu_type, catalog_qos, status_qos, imu_qos):
+                imu_type, catalog_qos, status_qos, imu_qos,
+                event_type=None, event_qos=None):
     """Wire ROS subscriptions on ``node``; types/QoS are injected for tests."""
     node.create_subscription(catalog_type, CATALOG_TOPIC, controller.on_catalog,
                              catalog_qos)
     node.create_subscription(status_type, STATUS_TOPIC, controller.on_status,
                              status_qos)
+    if event_type is not None:
+        node.create_subscription(event_type, EVENT_TOPIC, controller.on_event,
+                                 event_qos)
     node.create_subscription(imu_type, IMU_TOPIC, controller.on_imu, imu_qos)
 
 
@@ -521,7 +584,7 @@ def main():
     import rclpy
     from rclpy.executors import ExternalShutdownException
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-    from roboparty_inference.msg import PolicyCatalog, RobotStatus
+    from roboparty_inference.msg import PolicyCatalog, RobotEvent, RobotStatus
     from roboparty_inference.srv import SelectPolicy
     from sensor_msgs.msg import Imu
     from std_srvs.srv import Trigger
@@ -570,10 +633,16 @@ def main():
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
+        event_qos = QoSProfile(
+            depth=32,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
         attach_node(node, controller, catalog_type=PolicyCatalog,
                     status_type=RobotStatus, imu_type=Imu,
                     catalog_qos=catalog_qos, status_qos=status_qos,
-                    imu_qos=imu_qos)
+                    imu_qos=imu_qos, event_type=RobotEvent,
+                    event_qos=event_qos)
         try:
             rclpy.spin(node)
         except (ExternalShutdownException, KeyboardInterrupt):

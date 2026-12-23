@@ -32,10 +32,14 @@ def bridge_socket_path(config: dict | None = None) -> str:
 
 class RosBridgeClient:
     def __init__(self, path: str | None = None, *, on_catalog=None, on_status=None,
+                 on_event=None, on_connected=None, on_disconnected=None,
                  on_message=None, reconnect_delay: float = 1.0):
         self.path = path or bridge_socket_path()
         self._on_catalog = on_catalog
         self._on_status = on_status
+        self._on_event = on_event
+        self._on_connected = on_connected
+        self._on_disconnected = on_disconnected
         self._on_message = on_message
         self._reconnect_delay = max(0.05, float(reconnect_delay))
         self._task: asyncio.Task | None = None
@@ -157,6 +161,7 @@ class RosBridgeClient:
             self._writer = writer
             logger.info("connected to ROS bridge at %s", self.path,
                         extra={"event_type": "skill"})
+            await self._notify(self._on_connected)
             try:
                 while True:
                     line = await reader.readline()
@@ -179,7 +184,20 @@ class RosBridgeClient:
                 except Exception:
                     pass
                 self._fail_pending()
+                if not self._stopping:
+                    await self._notify(self._on_disconnected)
             await self._sleep()
+
+    @staticmethod
+    async def _notify(callback, *args) -> None:
+        if callback is None:
+            return
+        try:
+            result = callback(*args)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            logger.warning("ROS bridge connection callback failed", exc_info=True)
 
     async def _sleep(self) -> None:
         if not self._stopping:
@@ -203,6 +221,12 @@ class RosBridgeClient:
         if message.get("type") == "status":
             if self._on_status is not None:
                 result = self._on_status(message)
+                if inspect.isawaitable(result):
+                    await result
+            return
+        if message.get("type") == "event":
+            if self._on_event is not None:
+                result = self._on_event(message)
                 if inspect.isawaitable(result):
                     await result
             return

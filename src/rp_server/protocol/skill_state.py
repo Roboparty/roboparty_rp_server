@@ -21,6 +21,7 @@ layered on later; ``clock`` is the injection seam for those timeout checks.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Callable, Optional
@@ -52,24 +53,109 @@ def _as_int(value) -> int:
 
 class SkillStateService:
     def __init__(self, *, catalog=None, broadcast: Optional[Callable] = None,
-                 clock: Optional[Callable[[], float]] = None):
+                 clock: Optional[Callable[[], float]] = None,
+                 stale_timeout_s: float = 1.0):
         self._catalog = catalog
         self._broadcast = broadcast
         self._clock = clock or time.monotonic
         self._raw: dict = {}
         self._has_status = False
         self._last_received: Optional[float] = None
-        # Stale-timeout detection is part of the reconnect/stale ticket; the
-        # field is consumed by skill gates and may be set there.
-        self.stale = False
+        self._stale_timeout_s = max(0.05, float(stale_timeout_s))
+        self._stale = False
+        self._stale_source = "none"
+        self._bridge_down = False
+        self._started_at = self._clock()
 
     def attach(self, broadcast) -> None:
         self._broadcast = broadcast
 
     @property
+    def stale_timeout_s(self) -> float:
+        return self._stale_timeout_s
+
+    @property
+    def stale(self) -> bool:
+        return self._stale
+
+    @stale.setter
+    def stale(self, value: bool) -> None:
+        # Kept writable for gate tests and explicit overrides; automatic
+        # expiry tracks its own source so a manual flag is not cleared by the
+        # watchdog on the next tick.
+        self._stale = bool(value)
+        self._stale_source = "manual" if self._stale else "none"
+
+    @property
     def last_received_at(self) -> Optional[float]:
         """Clock reading of the latest robot snapshot; None before any status."""
         return self._last_received
+
+    async def _broadcast_current(self) -> None:
+        if self._broadcast is None:
+            return
+        try:
+            await self._broadcast(self.snapshot())
+        except Exception as exc:
+            logger.warning("skill state broadcast failed: %s", exc)
+
+    async def set_bridge_available(self, available: bool) -> bool:
+        """Record bridge connectivity; losing the bridge makes state stale.
+
+        Reconnecting does not clear stale by itself: the bridge replays the
+        cached robot snapshot right away, and only receiving fresh status
+        clears the flag (truth comes from the robot, not from the socket).
+        """
+        if available:
+            self._bridge_down = False
+            return False
+        self._bridge_down = True
+        if self._stale:
+            return False
+        self._stale = True
+        self._stale_source = "auto"
+        await self._broadcast_current()
+        return True
+
+    async def check_stale(self) -> bool:
+        """Expire the snapshot after stale_timeout_s without a status update.
+
+        Returns True when the stale flag changed and a snapshot was broadcast.
+        """
+        now = self._clock()
+        if self._bridge_down:
+            expired = True
+        else:
+            reference = self._last_received if self._has_status else self._started_at
+            expired = reference is not None and (
+                now - reference >= self._stale_timeout_s)
+        if expired:
+            if self._stale:
+                return False
+            self._stale = True
+            self._stale_source = "auto"
+            logger.warning("robot skill state expired after %.2fs without status",
+                           self._stale_timeout_s, extra={"event_type": "skill"})
+            await self._broadcast_current()
+            return True
+        if self._stale and self._stale_source == "auto":
+            self._stale = False
+            self._stale_source = "none"
+            await self._broadcast_current()
+            return True
+        return False
+
+    async def republish(self) -> None:
+        await self._broadcast_current()
+
+    async def run_watchdog(self, interval_s: float = 0.1) -> None:
+        period = max(0.02, float(interval_s))
+        while True:
+            await asyncio.sleep(period)
+            try:
+                await self.check_stale()
+            except Exception:
+                logger.warning("skill stale watchdog failed", exc_info=True)
 
     def _allowed_ids(self) -> set[str]:
         catalog = self._catalog
@@ -155,9 +241,8 @@ class SkillStateService:
         self._raw = dict(raw)
         self._has_status = True
         self._last_received = self._clock()
-        if self._broadcast is not None:
-            try:
-                await self._broadcast(self.snapshot())
-            except Exception as exc:
-                logger.warning("skill state broadcast failed: %s", exc)
+        self._bridge_down = False
+        self._stale = False
+        self._stale_source = "none"
+        await self._broadcast_current()
         return True

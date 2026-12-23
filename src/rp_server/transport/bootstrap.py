@@ -46,6 +46,7 @@ from ..monitors.segment import SegmentRecorder
 from ..protocol.control_lease import ControlLease
 from ..protocol.handler import CommandHandler
 from ..protocol.notices import NoticeLog
+from ..protocol.skill_events import SkillEventService
 from ..protocol.skill_service import SkillService
 from ..protocol.skill_state import SkillStateService
 from ..protocol.skills import SkillCatalogService
@@ -103,6 +104,7 @@ class Runtime:
     status: Any
     skills: Any
     skill_state: Any
+    skill_events: Any
     skill_service: Any
     bridge: Any
     route: Any
@@ -148,12 +150,39 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
     status = StatusService(notices=notices)
     skills = SkillCatalogService()
     skill_cfg = config.get("skill", {}) or {}
-    skill_state = SkillStateService(catalog=skills,
-                                    clock=skill_cfg.get("clock") or time.monotonic)
+    skill_state = SkillStateService(
+        catalog=skills,
+        clock=skill_cfg.get("clock") or time.monotonic,
+        stale_timeout_s=float(skill_cfg.get("stale_timeout_s", 1.0)),
+    )
+    skill_events = SkillEventService()
+
+    async def _bridge_connected() -> None:
+        await skill_state.set_bridge_available(True)
+        # A reconnecting pad/bridge must refresh the pad even when the stored
+        # snapshots happen to be unchanged.
+        await skills.republish()
+        await skill_state.republish()
+
+    async def _bridge_disconnected() -> None:
+        await skill_state.set_bridge_available(False)
+
+    async def _bridge_catalog(entries) -> None:
+        # Every /policy_catalog message from the robot (initial load or
+        # inference restart) refreshes connected pads even if entries match.
+        changed = await skills.update_catalog(entries, force=True)
+        if changed:
+            # The allowed set changed; re-project state so filtered fields
+            # (selected/active/executable) stay consistent with the catalog.
+            await skill_state.republish()
+
     bridge = RosBridgeClient(
         bridge_socket_path(config),
-        on_catalog=skills.update_catalog,
+        on_catalog=_bridge_catalog,
         on_status=skill_state.update_status,
+        on_event=skill_events.handle,
+        on_connected=_bridge_connected,
+        on_disconnected=_bridge_disconnected,
         reconnect_delay=float(skill_cfg.get("reconnect_delay_s", 1.0)),
     )
 
@@ -337,6 +366,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
     status.attach(telemetry.broadcast)
     skills.attach(telemetry.broadcast)
     skill_state.attach(telemetry.broadcast)
+    skill_events.attach(telemetry.broadcast)
     route = RouteArbiter(status=status, notice_log=notices, lease=lease,
                          config=config.get("route", {}))
     skill_service = SkillService(
@@ -445,6 +475,7 @@ def build_runtime(config: dict, *, min_jwt_ttl_s: int) -> Runtime:
         status=status,
         skills=skills,
         skill_state=skill_state,
+        skill_events=skill_events,
         skill_service=skill_service,
         bridge=bridge,
         route=route,

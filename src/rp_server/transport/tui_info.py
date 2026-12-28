@@ -31,13 +31,17 @@ class BoardInfo:
         self._motor_cache_s = motor_cache_s
         self._identity_cache_s = identity_cache_s
         self._extra_features = tuple(extra_features or ())
-        self._motor_cache = {"at": 0.0, "rows": []}
-        self._identity_cache = {"at": 0.0, "data": {}}
+        # Use an explicit unset sentinel: time.monotonic() can start near 0
+        # on a freshly booted host, and 0.0 would otherwise look like a fresh
+        # cache entry for the first TTL seconds.
+        self._motor_cache = {"at": None, "rows": []}
+        self._identity_cache = {"at": None, "data": {}}
 
     async def motor_errors(self) -> list[dict]:
         """Read-only motor errors from TUI; fall back to the direct driver."""
         now = time.monotonic()
-        if now - self._motor_cache["at"] < self._motor_cache_s:
+        if (self._motor_cache["at"] is not None
+                and now - self._motor_cache["at"] < self._motor_cache_s):
             return list(self._motor_cache["rows"])
         if self._mock:
             rows = list(self._motors.get_errors())
@@ -67,7 +71,8 @@ class BoardInfo:
     async def identity(self) -> dict:
         """Public robot identity; SN/model come from TUI, never from rp_server."""
         now = time.monotonic()
-        if now - self._identity_cache["at"] < self._identity_cache_s:
+        if (self._identity_cache["at"] is not None
+                and now - self._identity_cache["at"] < self._identity_cache_s):
             return dict(self._identity_cache["data"])
         data = {
             "serial": "",

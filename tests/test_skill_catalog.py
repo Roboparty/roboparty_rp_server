@@ -98,7 +98,7 @@ def test_catalog_service_filters_only_motion_and_broadcasts_on_change():
 
     async def run():
         service = SkillCatalogService(broadcast=broadcast)
-        assert service.snapshot().skill_catalog.entries == []
+        assert list(service.snapshot().skill_catalog.entries) == []
         changed = await service.update_catalog([
             {"id": "wave/motion/wave", "kind": "motion", "policy": "wave"},
             {"id": "default/policy", "kind": "policy", "policy": "default"},

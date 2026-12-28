@@ -893,6 +893,18 @@ def test_first_connected_device_gets_ban_warning_once_across_restart(
             assert seen_notice is False
 
 
+class _LocalClientApp:
+    """ASGI wrapper that exposes a loopback peer to all TestClient versions."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") in ("http", "websocket"):
+            scope = dict(scope, client=("127.0.0.1", 50000))
+        await self.app(scope, receive, send)
+
+
 def _pair_http(client, caplog, public, name):
     started = client.post("/pair/session/start", json={
         "appPublicKey": public, "deviceName": name, "method": "code"})
@@ -924,7 +936,7 @@ def test_multi_device_trust_list_http_auth_revoke_and_cli_consistency(
     app = make_app(tmp_path, monkeypatch, clock=clock, ttl=120)
     key_a, public_a = app_keypair()
     key_b, public_b = app_keypair()
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(_LocalClientApp(app)) as client:
         first = _pair_http(client, caplog, public_a, "phone-a")
         second = _pair_http(client, caplog, public_b, "phone-b")
         assert first["replaced"] == [] and second["replaced"] == []

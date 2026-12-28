@@ -179,6 +179,11 @@ class PolicyDriver:
         elif re.search(r"policy:=\S+", command):
             command = re.sub(r"policy:=\S+", f"policy:={policy}", command)
         env = os.environ.copy()
+        # Default to affinity mode so inference can start as robo without
+        # passwordless sudo; isolated cpuset mode remains opt-in through the
+        # service environment (ROBOT_CONTROL_ISOLATION=isolated).
+        if not env.get("ROBOT_CONTROL_ISOLATION"):
+            env["ROBOT_CONTROL_ISOLATION"] = "affinity"
         if self._developer_mode:
             logger.warning("DEVELOPER MODE: bypassing control lock %s",
                            self._lock_path, extra={"event_type": "policy"})

@@ -72,6 +72,6 @@ class SegmentPolicyIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 recorder.close()
             directory = Path(tmp) / driver.session_id
             meta = json.loads((directory / "meta.json").read_text())
-            self.assertEqual(meta["policy"], "walk")
+            self.assertEqual(meta["policy"], "app")
             self.assertEqual(meta["phase"], "stopped")
             self.assertEqual(meta["stop"]["exit_code"], 0)

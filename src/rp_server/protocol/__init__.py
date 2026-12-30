@@ -5,6 +5,8 @@
 """Protocol layer: generated protobuf bindings + codec + command handler."""
 
 PROTOCOL_VERSION = 2
+# The inference suite launched by rp_server is fixed; the pad and clients cannot override it.
+INFERENCE_POLICY = "app"
 PROTOCOL_FEATURES = (
     "pair-pin-v2",
     "pair-code-v1",
@@ -15,6 +17,7 @@ PROTOCOL_FEATURES = (
     "control-takeover-v1",
     "token-renew-v2",
     "skill-direct-v1",
+    "mode-switch-v1",
 )
 
 # Importing the generated package installs its directory on sys.path so the

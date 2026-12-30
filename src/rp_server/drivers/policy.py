@@ -16,12 +16,12 @@ import time
 import uuid
 from pathlib import Path
 
-from ..protocol import notices as codes
+from ..protocol import INFERENCE_POLICY, notices as codes
 
 logger = logging.getLogger("rp_server.policy")
 
-# ROS 2 package names use underscores. {policy} is replaced with the validated
-# PolicyCommand.name before launching.
+# ROS 2 package names use underscores. {policy} is always replaced with the
+# fixed inference suite name; clients cannot select another suite.
 DEFAULT_LAUNCH_CMD = "ros2 launch roboparty_inference inference.launch.py robot:=rpo policy:={policy}"
 _POLICY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -64,7 +64,7 @@ class PolicyDriver:
         self._notice_cb = notice_cb
         self._status_cb = status_cb
         self._start_blocked = start_blocked
-        self._default_policy = str(default_policy or "").strip()
+        self._default_policy = INFERENCE_POLICY
         self._probe_interval_s = float(probe_interval_s)
         self._probe_task = None
         self._probe_lost = False
@@ -140,16 +140,10 @@ class PolicyDriver:
         self._updated_at_ms = int(time.time() * 1000)
         await self._sync_status()
 
-        policy = str(name or "").strip() or self._default_policy
-        if not policy:
-            return await self._fail_start(
-                "no policy configured",
-                "推理启动失败：未指定策略，且未配置 robot.auto_start_policy",
-                reason="no_policy")
+        policy = INFERENCE_POLICY
         if not _POLICY_NAME.fullmatch(policy):
-            logger.error("invalid policy name: %r", name, extra={"event_type": "policy"})
             return await self._fail_start(
-                "invalid policy name", f"推理启动失败：policy 名称非法（{name!r}）")
+                "invalid policy name", f"推理启动失败：固定策略名非法（{policy!r}）")
         if self._start_blocked is not None and self._start_blocked():
             # 急停闩锁对**所有**启动入口生效（WS、/debug、开机自启），不靠调用方各查一遍。
             return await self._fail_start(
@@ -239,8 +233,7 @@ class PolicyDriver:
         self._message = "ready"
         self._updated_at_ms = int(time.time() * 1000)
         self._emit("running")
-        await self._notify(codes.INFERENCE_STARTED, "info",
-                           f"推理已启动（{policy}）", policy=policy)
+        await self._notify(codes.INFERENCE_STARTED, "info", "推理已启动")
         await self._sync_status()
         if self._ready_check is not None and self._probe_interval_s > 0:
             self._probe_task = asyncio.create_task(self._probe_loop(self._proc))

@@ -54,10 +54,12 @@ def _as_int(value) -> int:
 class SkillStateService:
     def __init__(self, *, catalog=None, broadcast: Optional[Callable] = None,
                  clock: Optional[Callable[[], float]] = None,
-                 stale_timeout_s: float = 1.0):
+                 stale_timeout_s: float = 1.0,
+                 policy_limits_provider: Optional[Callable[[], list]] = None):
         self._catalog = catalog
         self._broadcast = broadcast
         self._clock = clock or time.monotonic
+        self._policy_limits_provider = policy_limits_provider
         self._raw: dict = {}
         self._has_status = False
         self._last_received: Optional[float] = None
@@ -71,6 +73,9 @@ class SkillStateService:
 
     def attach(self, broadcast) -> None:
         self._broadcast = broadcast
+
+    def set_policy_limits_provider(self, provider: Optional[Callable[[], list]]) -> None:
+        self._policy_limits_provider = provider
 
     @property
     def stale_timeout_s(self) -> float:
@@ -232,6 +237,14 @@ class SkillStateService:
         except TypeError:
             return []
 
+    @property
+    def available_policies(self) -> list[str]:
+        return self._available_policies()
+
+    @property
+    def switch_pending(self) -> bool:
+        return _as_bool(self._raw.get("switch_pending", False))
+
     def _executable_entries(self, allowed: set[str]) -> list[str]:
         executable: list[str] = []
         seen: set[str] = set()
@@ -279,6 +292,30 @@ class SkillStateService:
     def executable_skill_ids(self) -> list[str]:
         return self._executable_entries(self._allowed_ids())
 
+    def _policy_limits(self) -> list:
+        provider = self._policy_limits_provider
+        if provider is None:
+            return []
+        try:
+            items = provider() or []
+            out = []
+            for item in items:
+                if isinstance(item, dict):
+                    policy = str(item.get("policy") or "")
+                    clip = item.get("clip_cmd") or []
+                else:
+                    policy, clip = item[0], item[1]
+                if not str(policy).strip():
+                    continue
+                out.append(skill_pb2.PolicyLimit(
+                    policy=str(policy).strip(),
+                    clip_cmd=[float(v) for v in clip],
+                ))
+            return out
+        except Exception:
+            logger.warning("unable to read policy limits", exc_info=True)
+            return []
+
     def _build(self) -> skill_pb2.SkillState:
         allowed = self._allowed_ids()
         raw = self._raw
@@ -300,6 +337,7 @@ class SkillStateService:
             available_policies=self._available_policies(),
             missing=bool(self.missing),
             protect_state=self._effective_protect_state(),
+            policy_limits=self._policy_limits(),
         )
 
     def _effective_protect_state(self) -> str:

@@ -37,7 +37,7 @@ class ControlSessions:
     """Lease bookkeeping and message handlers for every WebSocket session."""
 
     def __init__(self, *, handler, lease, access, pairing=None,
-                 skill_service=None,
+                 skill_service=None, mode_service=None,
                  takeover_timeout_s: float = TAKEOVER_TIMEOUT_S,
                  now=time.monotonic, resync=None, protect_state=None):
         self._handler = handler
@@ -45,6 +45,7 @@ class ControlSessions:
         self._access = access
         self._pairing = pairing
         self._skill_service = skill_service
+        self._mode_service = mode_service
         self._resync = resync
         self._protect_state = protect_state
         self._takeover_timeout_s = float(takeover_timeout_s)
@@ -487,6 +488,12 @@ class ControlSessions:
             return self._spawn_envelopes(
                 session, body,
                 lambda: self._skill_service.handle(session, token, env))
+        if body == "mode_switch":
+            if self._mode_service is None:
+                return []
+            return self._spawn_envelopes(
+                session, body,
+                lambda: self._mode_service.handle(session, token, env))
         scope = "read" if body == "query" else "admin" if body == "reset" else "control"
         self._access.verify(token, scope)
         if body == "query":

@@ -191,7 +191,7 @@ def test_policy_query_start_stop():
     env.policy_command.action = commands_pb2.PolicyCommand.ACTION_START
     out = _run(_handler(policy=policy), env)
     assert out[0].policy_response.state == responses_pb2.PolicyResponse.STATE_RUNNING
-    assert policy.started == ["default"]
+    assert policy.started == ["app"]
 
 
 def test_policy_empty_name_uses_configured_default_policy():
@@ -201,8 +201,8 @@ def test_policy_empty_name_uses_configured_default_policy():
     env.policy_command.name = "  "
     out = _run(_handler(policy=policy, default_policy="beyondmimic"), env)
     assert out[0].policy_response.state == responses_pb2.PolicyResponse.STATE_RUNNING
-    assert policy.started == ["beyondmimic"]
-    assert out[0].policy_response.name == "beyondmimic"
+    assert policy.started == ["app"]
+    assert out[0].policy_response.name == "app"
 
 
 def test_reset():

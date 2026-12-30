@@ -19,7 +19,7 @@ import psutil
 
 from roboparty.v1 import commands_pb2, envelope_pb2, responses_pb2
 
-from . import PROTOCOL_FEATURES, PROTOCOL_VERSION
+from . import INFERENCE_POLICY, PROTOCOL_FEATURES, PROTOCOL_VERSION
 from .codec import Envelope
 from .enums import axis_name, button_name, button_state_name
 
@@ -47,7 +47,7 @@ class CommandHandler:
         self.bms = bms
         self.joy = joy
         self.policy = policy
-        self._default_policy = str(default_policy or "").strip()
+        self._default_policy = INFERENCE_POLICY
         # Optional async provider returning read-only motor error dicts
         # (rp_server wires this to the robopi-tui backend).
         self._motor_errors_provider = motor_errors
@@ -160,7 +160,7 @@ class CommandHandler:
         cmd = env.policy_command
         name = str(cmd.name or "").strip()
         if cmd.action == commands_pb2.PolicyCommand.ACTION_START:
-            name = name or self._default_policy
+            name = INFERENCE_POLICY
             ok = await self.policy.start(name)
             state = _PolicyState.STATE_RUNNING if ok else _PolicyState.STATE_FAIL
         elif cmd.action == commands_pb2.PolicyCommand.ACTION_STOP:

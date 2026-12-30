@@ -53,6 +53,7 @@ def create_app(config: dict) -> FastAPI:
     app.state.skill_state = rt.skill_state
     app.state.skill_events = rt.skill_events
     app.state.skill_service = rt.skill_service
+    app.state.mode_service = rt.mode_service
     app.state.ros_bridge = rt.bridge
     app.state.route = rt.route
     app.state.board_about = rt.board_about
@@ -73,6 +74,7 @@ def create_app(config: dict) -> FastAPI:
     sessions = ControlSessions(
         handler=rt.handler, lease=rt.lease, access=rt.access,
         pairing=rt.pairing, skill_service=rt.skill_service,
+        mode_service=rt.mode_service,
         takeover_timeout_s=takeover_timeout_s,
         now=control_cfg.get("takeover_clock") or time.monotonic,
         resync=_resync_snapshots,

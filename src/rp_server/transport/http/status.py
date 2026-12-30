@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from google.protobuf.json_format import MessageToDict
 
 from ... import __version__
+from ...protocol import INFERENCE_POLICY
 
 
 def register(app, *, hardware_status, required_hardware, hardware_ready,
@@ -83,8 +84,7 @@ def register(app, *, hardware_status, required_hardware, hardware_ready,
             body = await request.json()
         except ValueError:
             pass
-        policy_name = str(body.get("policy") or "").strip() or str(default_policy or "").strip()
-        ok = await policy.start(policy_name)
+        ok = await policy.start(INFERENCE_POLICY)
         return {"ok": ok, "state": policy.state}
 
     @app.get("/api/status")

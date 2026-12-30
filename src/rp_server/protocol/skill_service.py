@@ -47,7 +47,8 @@ class SkillService:
                  status_route_provider: Optional[Callable[[], str]] = None,
                  clock: Callable[[], float] = time.monotonic,
                  rpc_timeout_s: float = 3.0,
-                 assumed_active_ttl_s: float = 1.0):
+                 assumed_active_ttl_s: float = 1.0,
+                 lock: Optional[asyncio.Lock] = None):
         self._access = access
         self._bridge = bridge
         self._catalog = catalog
@@ -59,8 +60,9 @@ class SkillService:
         self._rpc_timeout_s = max(0.05, float(rpc_timeout_s))
         self._assumed_active_ttl_s = max(0.05, float(assumed_active_ttl_s))
         # Serializes execute/abort orchestration so two select/play sequences
-        # can never interleave on the shared robot selection.
-        self._lock = asyncio.Lock()
+        # can never interleave on the shared robot selection. Mode switching
+        # may share this lock so those sequences cannot interleave either.
+        self._lock = lock or asyncio.Lock()
         # After play_selected succeeds the robot's 5 Hz snapshot may lag a few
         # hundred ms; keep the skill reserved until the snapshot shows active.
         self._assumed_active: Optional[tuple[str, float]] = None

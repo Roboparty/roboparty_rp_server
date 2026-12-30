@@ -51,6 +51,28 @@ message SkillState {
   // Robot error-protection fallback state derived from real robot events /
   // status: "", "protecting", "disabled", "protect_failed" or "unknown".
   string protect_state = 14;
+  // Per-policy command limits read by rp_server from the active suite YAML.
+  repeated PolicyLimit policy_limits = 15;
+}
+
+message PolicyLimit {
+  string policy = 1;
+  // [vx_min, vx_max, vy_min, vy_max, yaw_min, yaw_max] from the policy YAML.
+  repeated float clip_cmd = 2;
+}
+
+message ModeSwitchRequest {
+  string request_id = 1;
+  string policy = 2;
+}
+
+message ModeSwitchResult {
+  string request_id = 1;
+  string policy = 2;
+  bool accepted = 3;
+  // 0 success; 1..14 robot event codes; 20..24 rp_server mode errors.
+  uint32 code = 4;
+  string message = 5;
 }
 
 message SkillExecuteRequest {

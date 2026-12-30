@@ -83,18 +83,25 @@ def test_route_flag_is_repaired_when_deleted(tmp_path):
     asyncio.run(run())
 
 
-def test_policy_invalid_name_reports_failure_and_does_not_stay_starting(tmp_path):
+def test_policy_start_uses_fixed_app_suite_even_for_invalid_requested_name(tmp_path):
     async def run():
         seen = []
 
         async def notice(code, *, severity="info", text="", fields=None):
             seen.append((code, text))
 
-        driver = policy_mod.PolicyDriver(notice_cb=notice, status_cb=AsyncMock())
-        ok = await driver.start("bad name!")
-        assert ok is False
-        assert driver.state != "STARTING"
-        assert [c for c, _ in seen] == [codes.INFERENCE_START_FAILED]
+        driver = policy_mod.PolicyDriver(
+            "bash -c 'sleep 5'", notice_cb=notice, status_cb=AsyncMock())
+        try:
+            ok = await driver.start("bad name!")
+            assert ok is True
+            assert driver.name == "app"
+            assert driver.state != "FAIL"
+            assert [(c, t) for c, t in seen if c == codes.INFERENCE_STARTED] == [
+                (codes.INFERENCE_STARTED, "推理已启动")
+            ]
+        finally:
+            await driver.stop()
     asyncio.run(run())
 
 

@@ -23,8 +23,10 @@ from .http import about as about_routes
 from .http import pairing as pairing_routes
 from .http import status as status_routes
 from .http import tui as tui_routes
+from .http import wifi as wifi_routes
 from .ws import json_endpoint, proto_endpoint
 from .ws.session import ControlSessions
+from ..wifi import WifiService
 
 logger = logging.getLogger("rp_server.transport")
 
@@ -54,6 +56,8 @@ def create_app(config: dict) -> FastAPI:
     app.state.ros_bridge = rt.bridge
     app.state.route = rt.route
     app.state.board_about = rt.board_about
+    wifi_cfg = config.get("wifi", {}) or {}
+    app.state.wifi = WifiService(socket_path=wifi_cfg.get("priv_socket"))
     control_cfg = config.get("control", {}) or {}
     try:
         takeover_timeout_s = float(control_cfg.get("takeover_timeout_s", 15.0))
@@ -90,6 +94,8 @@ def create_app(config: dict) -> FastAPI:
                   "/pair/apps", "/pair/revoke"}
         if path not in public:
             if path == "/api/pairing/apps" or path.startswith("/api/pairing/apps/"):
+                required = "read" if request.method in ("GET", "HEAD") else "control"
+            elif path == "/api/wifi" or path.startswith("/api/wifi/"):
                 required = "read" if request.method in ("GET", "HEAD") else "control"
             else:
                 required = "read" if request.method in ("GET", "HEAD") else "admin"
@@ -224,6 +230,7 @@ def create_app(config: dict) -> FastAPI:
                             software_sn_path=rt.software_sn_path,
                             lamp=rt.leds, notices=rt.notices, lease=rt.lease)
     tui_routes.register(app, tui=rt.tui)
+    wifi_routes.register(app, wifi=app.state.wifi)
     json_endpoint.register(app, access=rt.access, pairing=rt.pairing, jwt_key=rt.jwt_key,
                            jwt_ttl_s=rt.jwt_ttl_s, telemetry=rt.telemetry,
                            sessions=sessions, notices=rt.notices)

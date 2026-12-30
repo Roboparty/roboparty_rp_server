@@ -40,6 +40,12 @@ board, `grpcio-tools` on the build host). The generated bindings under
 | GET | `/identity` | Minimal public handshake view: `server`, `protocolVersion`, `features`, `spkiSha256`, `tlsSpkiSha256`, `tlsEnabled` (no SN/keys/model) |
 | GET | `/public/about` | Unauthenticated limited robot about view (untrusted display data): `server`, `serverVersion`, `protocolVersion`, `features`, `model` |
 | GET | `/api/about` | Authenticated full about view (`read` token): identity/software SN, public key fingerprints, deb package versions (`roboparty-*` / `robopi-*` via `dpkg-query`), hardware status, optional firmware version and product profile |
+| GET | `/api/wifi/status` | Robot Wi-Fi status (`read`): station + AP + naming metadata from `rp-priv` |
+| POST | `/api/wifi/scan` | Rescan robot `wlan0` Wi-Fi list (`control`) |
+| POST | `/api/wifi/station/connect` | Connect robot `wlan0` to `{ssid, password?}` (`control`) |
+| POST | `/api/wifi/station/disconnect` | Disconnect robot `wlan0` station (`control`) |
+| PUT | `/api/wifi/ap` | Update robot AP (`custom_name?`, `password?`, `channel?`, `hw_mode?`, `country?`, `addr?`) and schedule restart (`control`) |
+| POST | `/api/wifi/ap/restart` | Restart `robopi-wifi-ap.service` (`control`) |
 | GET | `/api/pairing/apps` | Authenticated paired-device trust list (`read` token): `appKeyId`, `deviceName`, `scopes`, `createdAt`, `revoked`, `revokedAt`, `revokedReason` |
 | DELETE | `/api/pairing/apps/{appKeyId}` | Revoke a paired app key (`control` token); revoked keys are rejected for HTTP/WS auth and reconnects |
 | POST | `/auth/challenge` | App-key HTTP auth: `{appKeyId}` → `{challenge, expiresIn}` for paired/unrevoked keys |
@@ -111,7 +117,8 @@ board, `grpcio-tools` on the build host). The generated bindings under
 ### Shared access and control ownership
 
 - HTTP routes require `Authorization: Bearer <token>`: `read` for GET/HEAD and
-  `admin` for writes (`control` for `/api/pairing/apps*` trust-list management).
+  `admin` for writes (`control` for `/api/pairing/apps*` trust-list management
+  and `/api/wifi/*` Wi-Fi configuration).
   `/health`, `/identity`, `/public/about` and the pairing/auth challenge routes
   are public; pairing session endpoints keep their local-operator/one-time-code
   checks and `/auth/token` requires a valid app-key signature. Forwarded client
@@ -127,7 +134,9 @@ board, `grpcio-tools` on the build host). The generated bindings under
   paired App JWT or configure a random `RP_SERVICE_TOKEN` of at least 32
   characters in the protected service environment. Native clients use the same
   token. Default `auth.service_scopes` are `[read, control, admin]` so the local
-  MCP service can use `reset`; drop `admin` when it is not needed. Never put
+  MCP service can use `reset`; drop `admin` when it is not needed. This local
+  service credential is trusted and may also call `/api/wifi/*`; paired Android
+  apps use their normal `read`/`control` JWT scopes. Never put
   tokens in URLs. Use TLS for network deployment.
 - `/ws-json` accepts a valid Bearer directly and keeps the signed challenge as a
   fallback. Tokens are session-bound; expiry, pairing revocation and reduced
@@ -340,10 +349,18 @@ not part of the product provisioning flow.
 ### Service Management
 
 ```bash
-systemctl status rp-server
+systemctl status rp-server rp-priv
 journalctl -u rp-server -f
-systemctl restart rp-server
+journalctl -u rp-priv -f
+systemctl restart rp-server rp-priv
 ```
+
+`rp-priv.service` runs as root and owns `/run/roboparty/rp-priv.sock`
+(`root:robo 0660`); `rp-server` stays `User=robo` and talks to it over that
+local Unix socket. AP configuration is written to
+`/etc/roboparty/robopi-wifi-ap` (via `roboparty_ap_setting` when installed) and
+applied by `robopi-wifi-ap.service`; station operations use NetworkManager on
+`wlan0`.
 
 ### Environment Variables (`/etc/default/rp-server`)
 
@@ -357,10 +374,12 @@ systemctl restart rp-server
 | `RP_DEBUG_API` | `1` enables the write-capable `/debug/*` endpoints; unset in production |
 | `RP_STATE_DIR` | Mutable state (notice history, autostart marker); defaults to `STATE_DIRECTORY` |
 | `RP_JOY_ROUTE_FLAG` | Route flag the bridge reads (default `/dev/shm/roboparty-joy-route`) |
+| `RP_PRIV_SOCKET` | Unix socket used by `rp-server` and `rp-priv` (default `/run/roboparty/rp-priv.sock`) |
 | `ROS_SETUP` / `ROS_DISTRO` | Which `/opt/ros/*/setup.bash` the readiness probe sources |
 
 ### Config Notes (`config/server.yaml`)
 
+- `wifi.priv_socket`: optional override for the `rp-priv` Unix socket (defaults to `RP_PRIV_SOCKET` or `/run/roboparty/rp-priv.sock`)
 - `server.mock`: must be `false` in production
 - `hardware.required`: default `["motors", "imu"]` for direct hardware. In the
   default `telemetry.imu_source: ros` mode only motors are required. The

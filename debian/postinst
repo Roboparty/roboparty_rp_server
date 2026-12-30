@@ -22,6 +22,13 @@ if [ -f /dev/shm/roboparty-control.lock ] && [ ! -L /dev/shm/roboparty-control.l
 fi
 
 systemctl daemon-reload || true
+systemctl enable rp-priv.service || true
+if systemctl is-active --quiet rp-priv.service; then
+    systemctl restart rp-priv.service ||
+        echo "roboparty-rp-server: restart failed; check journalctl -u rp-priv" >&2
+else
+    systemctl start rp-priv.service || true
+fi
 systemctl enable rp-server.service || true
 # The bridge is the only publisher on /joy (app route and physical gamepad),
 # so it has to come back after a reimage, not only when someone starts it.

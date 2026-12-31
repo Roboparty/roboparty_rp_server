@@ -22,6 +22,9 @@ if [ -f /dev/shm/roboparty-control.lock ] && [ ! -L /dev/shm/roboparty-control.l
 fi
 
 systemctl daemon-reload || true
+# rp-priv has ReadWritePaths=/run/roboparty; create the shared runtime
+# directory now so an immediate start/upgrade cannot race boot-time creation.
+systemd-tmpfiles --create /usr/lib/tmpfiles.d/roboparty-rp-server.conf || true
 systemctl enable rp-priv.service || true
 if systemctl is-active --quiet rp-priv.service; then
     systemctl restart rp-priv.service ||

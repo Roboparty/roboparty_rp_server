@@ -151,7 +151,7 @@ def telemetry_json(env: Envelope) -> Optional[dict]:
     if body == "notice":
         n = env.notice
         return {"type": "notice", "timestamp": stamp, "seq": n.seq,
-                "code": n.code, "severity": n.severity, "text": n.text,
+                "code": n.code, "severity": n.severity,
                 "at_ms": n.at_ms, "sticky": n.sticky, "replayed": n.replayed,
                 "fields": {f.key: f.value for f in n.fields}}
     if body == "motors":

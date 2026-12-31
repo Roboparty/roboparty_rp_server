@@ -3,11 +3,11 @@
 
 """Fault reports: realtime fault state + append-only SQLite history.
 
-The fault catalog lives in code (`CATALOG`, `SRV_*` codes). Each history row
-snapshots severity/name/text so clients never need a second catalog. Realtime
-items are derived from live conditions (never persisted, no ids); a history
-row is written on the absent -> present edge BEFORE the realtime state is
-published (so anything visible as realtime already exists in history).
+The fault catalog lives in code (`CATALOG`, `SRV_*` codes). History rows store
+only code + severity + fields; display copy is resolved client-side (name/text
+are reserved in the proto). Realtime items are derived from live conditions
+(never persisted, no ids); a history row is written on the absent -> present
+edge BEFORE the realtime state is published.
 """
 
 from __future__ import annotations
@@ -401,43 +401,42 @@ class FaultService:
 
     async def _apply_code_locked(self, code: str, details: dict[str, dict]) -> bool:
         """Apply a code update while holding ``self._lock``."""
-        if True:
-            existing = {key: info for (c, key), info in self._conditions.items() if c == code}
-            normalized = {}
-            for key, info in details.items():
-                normalized[key] = {"fields": _pairs(info.get("fields"))}
-            changed = False
-            # A pending condition that is no longer active becomes history-only
-            # (it did occur, but retrying must not resurrect it in realtime).
-            for pkey, pitem in list(self._pending.items()):
-                if pkey[0] == code and pkey[1] not in normalized:
-                    pitem["event"] = True
-            # Write history for newly-active details BEFORE exposing realtime.
-            for key in sorted(normalized):
-                if key not in existing:
-                    severity = self._catalog(code)
-                    info = normalized[key]
-                    record = self._append_history(
-                        code=code, severity=severity,
-                        fields=info["fields"], detail_key=key,
-                    )
-                    if record is None:
-                        # Keep old state; retry on next update.
-                        continue
-                    self._conditions[(code, key)] = info
+        existing = {key: info for (c, key), info in self._conditions.items() if c == code}
+        normalized = {}
+        for key, info in details.items():
+            normalized[key] = {"fields": _pairs(info.get("fields"))}
+        changed = False
+        # A pending condition that is no longer active becomes history-only
+        # (it did occur, but retrying must not resurrect it in realtime).
+        for pkey, pitem in list(self._pending.items()):
+            if pkey[0] == code and pkey[1] not in normalized:
+                pitem["event"] = True
+        # Write history for newly-active details BEFORE exposing realtime.
+        for key in sorted(normalized):
+            if key not in existing:
+                severity = self._catalog(code)
+                info = normalized[key]
+                record = self._append_history(
+                    code=code, severity=severity,
+                    fields=info["fields"], detail_key=key,
+                )
+                if record is None:
+                    # Keep old state; retry on next update.
+                    continue
+                self._conditions[(code, key)] = info
+                changed = True
+                await self._publish_records([record])
+            else:
+                if self._conditions[(code, key)] != normalized[key]:
+                    self._conditions[(code, key)] = normalized[key]
                     changed = True
-                    await self._publish_records([record])
-                else:
-                    if self._conditions[(code, key)] != normalized[key]:
-                        self._conditions[(code, key)] = normalized[key]
-                        changed = True
-            for key in sorted(existing):
-                if key not in normalized:
-                    self._conditions.pop((code, key), None)
-                    changed = True
-            if changed:
-                await self._broadcast_env(self.snapshot_envelope())
-            return changed
+        for key in sorted(existing):
+            if key not in normalized:
+                self._conditions.pop((code, key), None)
+                changed = True
+        if changed:
+            await self._broadcast_env(self.snapshot_envelope())
+        return changed
 
     async def set_condition(self, code: str, detail_key: str = "", *,
                             active: bool = True, text: str = "",
@@ -551,6 +550,7 @@ class FaultService:
 
     async def on_motor_states(self, states: list[dict]) -> None:
         if not states:
+            await self.clear_code("SRV_MOTOR_FAULT")
             await self.set_condition("SRV_MOTOR_OFFLINE", active=True)
             return
         await self.clear_code("SRV_MOTOR_OFFLINE")
@@ -618,7 +618,6 @@ class FaultService:
                 await self.clear_code(code)
 
     ROBOT_EVENT_FAULTS = {
-        10: "SRV_MOTOR_OFFLINE",
         12: "SRV_JOINT_LIMIT",
         13: "SRV_ROBOT_FALL",
         14: "SRV_ROBOT_ACTION_INVALID",

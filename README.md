@@ -52,7 +52,8 @@ board, `grpcio-tools` on the build host). The generated bindings under
 | POST | `/auth/token` | App-key HTTP auth: `{appKeyId, signature}` over `<appKeyId>:<challenge>` → short-lived Bearer JWT |
 | GET | `/api/status` | Full hardware snapshot |
 | GET | `/sysinfo` | CPU / memory / load |
-| POST | `/debug/notice` | Emit one notice into the live broadcast; **404 unless `RP_DEBUG_API=1`** |
+| POST | `/debug/notice` | Emit one notice into the live broadcast (code + fields); **404 unless `RP_DEBUG_API=1`** |
+| POST | `/debug/fault` | Inject a fault condition/history event (`code`, `active`, `detail_key`, `fields`; or `event:true`); **404 unless `RP_DEBUG_API=1`** |
 | POST | `/debug/policy/start` | Start inference by hand; **404 unless `RP_DEBUG_API=1`**, `409` while a software stop is latched |
 | WS | `/ws` | Protobuf binary control/telemetry plus a JSON control plane; Bearer at connect **or** in-band app-key challenge |
 | WS | `/ws-json` | App/diagnostic JSON control/telemetry; Bearer token or app-key challenge; v2 requires WSS |
@@ -148,22 +149,26 @@ board, `grpcio-tools` on the build host). The generated bindings under
 - When another paired session already holds control, its `lease.acquire`
   receives a structured error:
   `{"type":"error","code":"CONTROL_BUSY","reason":"CONTROL_BUSY_BY_OTHER",
-  "message":"...","owner":{"appKeyId","deviceName"},
-  "takeover":{"request_id","status":"pending","expires_in_ms"}}`.
+  "owner":{"appKeyId","deviceName"},
+  "takeover":{"request_id","status":"pending","expires_in_ms"}}`
+  (`reason` is `CONTROL_BUSY_SAME_APP` for the same paired key,
+  `CONTROL_BUSY_HANDOFF` during handoff; no display text is sent).
   The server sends the current owner a JSON text takeover request:
   `{"type":"takeover_request","request_id","from_app_key_id",
-  "from_device_name","expires_in_ms","message"}`. Only that owning connection
+  "from_device_name","from_device","expires_in_ms"}`. Only that owning connection
   may answer `{"type":"takeover_response","request_id","accept":true|false}`
   (other sessions get `TAKEOVER_NOT_ALLOWED`; missing/expired/forged ids get
   `TAKEOVER_REQUEST_INVALID`). The requester receives
-  `{"type":"takeover_result","request_id","status","message"}` with status
-  `accepted` (owner confirmed; owner's lease was released normally without
-  stopping inference or clearing a latched software stop, so the next
-  `lease.acquire` succeeds), `rejected` (owner keeps control), `expired`
-  (`control.takeover_timeout_s`, default 15 s), `released` (owner manually
-  released/disconnected/timed out before confirmation, so no confirmation is
-  needed), `superseded`, or `cancelled` (requester went away). The owner also
-  receives a `takeover_result` acknowledgement for `accepted`/`rejected`.
+  `{"type":"takeover_result","request_id","status","reason"?,"role"?}` with status
+  `accepted` (role=owner|requester; owner confirmed; owner's lease was released
+  normally without stopping inference or clearing a latched software stop, so
+  the next `lease.acquire` succeeds), `rejected` (owner keeps control),
+  `expired` (`control.takeover_timeout_s`, default 15 s; reason=timeout),
+  `released` (owner manually released/disconnected/timed out before confirmation,
+  so no confirmation is needed), `superseded`, or `cancelled` (requester went
+  away; reason=requester_gained_control|requester_released|requester_disconnected|
+  owner_changed|superseded). The owner also receives a `takeover_result`
+  acknowledgement for `accepted`/`rejected`.
 - While a session holds an active control lease (including fresh/heartbeat TTL
   before timeout), `POST /pair/session/start` rejects new code **and** color
   pairing requests with HTTP 409
@@ -372,7 +377,7 @@ applied by `robopi-wifi-ap.service`; station operations use NetworkManager on
 | `RP_STOP_SCRIPT` | Software-stop script path |
 | `RP_MOCK` | Force mock mode (DO NOT set in production) |
 | `RP_DEBUG_API` | `1` enables the write-capable `/debug/*` endpoints; unset in production |
-| `RP_STATE_DIR` | Mutable state (notice history, autostart marker); defaults to `STATE_DIRECTORY` |
+| `RP_STATE_DIR` | Mutable state (`rp_server.sqlite3` fault history, autostart marker); defaults to `STATE_DIRECTORY` |
 | `RP_JOY_ROUTE_FLAG` | Route flag the bridge reads (default `/dev/shm/roboparty-joy-route`) |
 | `RP_PRIV_SOCKET` | Unix socket used by `rp-server` and `rp-priv` (default `/run/roboparty/rp-priv.sock`) |
 | `ROS_SETUP` / `ROS_DISTRO` | Which `/opt/ros/*/setup.bash` the readiness probe sources |

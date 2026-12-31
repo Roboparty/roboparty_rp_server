@@ -314,3 +314,18 @@ def test_inference_stopped_does_not_clear_unexpected_exit(tmp_path):
         service.close()
 
     run(scenario())
+
+
+def test_json_gateway_serializes_notice_without_text():
+    from rp_server.transport.json_gateway import telemetry_json
+    env = Envelope()
+    env.notice.seq = 7
+    env.notice.code = "INFERENCE_STARTED"
+    env.notice.severity = 1
+    env.notice.sticky = False
+    env.notice.fields.add(key="reason_code", value="2")
+    payload = telemetry_json(env)
+    assert payload["type"] == "notice"
+    assert payload["code"] == "INFERENCE_STARTED"
+    assert "text" not in payload
+    assert payload["fields"] == {"reason_code": "2"}

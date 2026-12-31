@@ -1,13 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0
-"""Monotonic notice log with a small, persisted tail.
+"""Monotonic in-memory notice log (ephemeral one-shot events).
 
-Notices are one-shot events ("what happened"). They carry a ``seq`` so a
-client that reconnects can tell whether it missed any, and the newest few are
-kept both in memory and on disk so "why did inference die?" still has an
-answer after rp_server itself restarts.
-
-Persistence is deliberately tiny and atomic: a fixed-size ring written to a
-temp file and renamed. Losing the file costs history, never control.
+Notices carry ``seq`` so a client can detect missed events; optional disk
+persistence remains for tests/legacy constructors but production uses the
+default pathless NoticeLog. Text copy is resolved client-side from code+fields.
 """
 
 from __future__ import annotations

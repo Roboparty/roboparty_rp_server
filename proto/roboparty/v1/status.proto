@@ -88,8 +88,7 @@ enum NoticeSeverity {
 
 message Notice {
   uint64 seq = 1;
-  // Stable machine-readable code; clients render known codes themselves and
-  // fall back to `text` for anything they do not know.
+  // Stable machine-readable code; clients render copy from code + fields.
   string code = 2;
   NoticeSeverity severity = 3;
   reserved 4;  // was text; display copy is resolved client-side by code+fields.

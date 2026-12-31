@@ -6,7 +6,7 @@
 
 The contract is ``proto/roboparty/v1`` (generated into ``protocol/gen``); every
 message on every transport is an ``Envelope``. The legacy AT/JSON encodings were
-removed (see docs/plan-protocol-v1.md).
+removed.
 
 Framing per transport:
   - WebSocket : one ``Envelope`` per binary frame (no extra framing).

@@ -30,11 +30,12 @@ logger = logging.getLogger("rp_server.route")
 
 class RouteArbiter:
     def __init__(self, *, status, notice_log, lease=None, config: dict | None = None,
-                 probe: Callable[[], Optional[Gamepad]] = None):
+                 probe: Callable[[], Optional[Gamepad]] = None, faults=None):
         cfg = config or {}
         self._status = status
         self._notices = notice_log
         self._lease = lease
+        self._faults = faults
         self._poll_s = float(cfg.get("poll_s", 0.25))
         self._debounce_s = float(cfg.get("debounce_s", 0.8))
         self._flag_path = Path(cfg.get("flag_path", "/dev/shm/roboparty-joy-route"))
@@ -164,17 +165,21 @@ class RouteArbiter:
         if now - self._gone_since < self._debounce_s:
             return
         was_present = self._gamepad is not None
+        was_route = self._route == "gamepad"
         self._close_device()
         self._active = False
         self._gamepad = None
+        if (was_present or was_route) and self._faults is not None:
+            try:
+                await self._faults.on_gamepad_present(False)
+            except Exception as exc:
+                logger.warning("gamepad fault clear failed: %s", exc)
         if self._route == "gamepad":
             self._route = "app"
             self._write_flag("app")
             await self._status.set_gamepad(False)
             await self._status.set_route("app")
-            await self._notices.emit(
-                codes.ROUTE_APP_ACTIVE, severity="info",
-                text="手柄已断开，掌机可以接管")
+            await self._notices.emit(codes.ROUTE_APP_ACTIVE, severity="info")
             logger.info("input route: gamepad -> app", extra={"event_type": "route"})
         elif was_present:
             await self._status.set_gamepad(False)
@@ -186,12 +191,17 @@ class RouteArbiter:
             await self._lease.revoke("gamepad")
         self._write_flag("gamepad")
         await self._publish_state()
-        name = self._gamepad.name if self._gamepad else "手柄"
+        name = self._gamepad.name if self._gamepad else ""
+        device = self._gamepad.device if self._gamepad else ""
         await self._notices.emit(
             codes.PAD_BLOCKED_BY_GAMEPAD, severity="error", sticky=True,
-            text=f"手柄已接入（{name}），掌机暂不能控制，请先拔掉手柄",
-            fields={"device": self._gamepad.device if self._gamepad else ""},
+            fields={"name": name, "device": device},
         )
+        if self._faults is not None:
+            try:
+                await self._faults.on_gamepad_present(True, name=name, device=device)
+            except Exception as exc:
+                logger.warning("gamepad fault report failed: %s", exc)
         logger.info("input route: app -> gamepad", extra={"event_type": "route"})
 
     async def _publish_state(self) -> None:

@@ -326,7 +326,7 @@ def test_ws_pushes_status_then_replays_notice_tail(app):
     # otherwise a reconnecting pad cannot learn why inference died.
     import asyncio
     asyncio.run(app.state.notices.emit("INFERENCE_EXITED", severity="error",
-                                       text="推理已退出"))
+                                       fields={"exit_code": 1}))
 
     with TestClient(app) as client, connect(client) as ws:
         authenticate(ws, private, key_id)

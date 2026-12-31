@@ -77,6 +77,8 @@ def _load_config(config_path: str = "") -> dict:
 
     if os.environ.get("RP_MOCK", "") in ("1", "true", "TRUE"):
         config.setdefault("server", {})["mock"] = True
+    # Internal wiring for rp_server only; not a user-facing config key.
+    config["_robot_config_path"] = config_path
     return config
 
 

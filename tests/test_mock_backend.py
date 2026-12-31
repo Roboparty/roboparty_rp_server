@@ -159,5 +159,5 @@ def test_empty_policy_uses_default_policy_from_config(tmp_path, monkeypatch):
         env.policy_command.action = commands_pb2.PolicyCommand.ACTION_START
         response = asyncio.run(app.state.rp.handler.handle(env))
         assert response[0].policy_response.state == responses_pb2.PolicyResponse.STATE_RUNNING
-        assert response[0].policy_response.name == "beyondmimic"
-        assert app.state.rp.policy.name == "beyondmimic"
+        assert response[0].policy_response.name == "app"
+        assert app.state.rp.policy.name == "app"

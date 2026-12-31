@@ -18,7 +18,7 @@ class ControlError(RuntimeError):
 
 class ControlLease:
     def __init__(self, handler, ttl_s=3.0, input_timeout_s=0.5, now=time.monotonic,
-                 blocked=None, signal_lost=None):
+                 blocked=None, signal_lost=None, fault_cb=None):
         if not all(math.isfinite(v) and v > 0 for v in (ttl_s, input_timeout_s)):
             raise ValueError("control timeouts must be positive finite seconds")
         self.handler = handler
@@ -30,6 +30,7 @@ class ControlLease:
         # rp_server currently stops forwarding; a robot motion node can later
         # subscribe to this event when it supports one.
         self.signal_lost = signal_lost
+        self.fault_cb = fault_cb
         self.owner = None
         self.deadline = 0.0
         self.last_input = None
@@ -128,8 +129,16 @@ class ControlLease:
             errors.append(exc)
         if errors:
             with self._lock:
+                first = not self.fault
                 self.fault = True
             logger.error("software stop failed; control blocked: %s", errors, extra={"event_type": "lease"})
+            if first and self.fault_cb is not None:
+                try:
+                    result = self.fault_cb("; ".join(str(e) for e in errors))
+                    if hasattr(result, "__await__"):
+                        await result
+                except Exception as exc:
+                    logger.warning("stop-failed fault hook failed: %s", exc)
             raise ControlError("STOP_FAILED", "software stop failed; operator recovery required")
 
     def _drop_owner_locked(self, reason):

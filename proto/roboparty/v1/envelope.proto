@@ -21,6 +21,7 @@ import "roboparty/v1/telemetry.proto";
 import "roboparty/v1/auth.proto";
 import "roboparty/v1/status.proto";
 import "roboparty/v1/skill.proto";
+import "roboparty/v1/fault.proto";
 
 message Envelope {
   Header header = 1;
@@ -44,6 +45,11 @@ message Envelope {
     SkillAbortRequest skill_abort = 24;
     // Ask for immediate RobotStatus/SkillState truth snapshots (resync).
     StateSyncRequest state_sync = 25;
+    // Switch the active motion mode policy (default/amp/soft) via the same
+    // select_policy + play_selected bridge path used by skills.
+    ModeSwitchRequest mode_switch = 26;
+    // Incremental fetch of fault history records newer than `since_seq`.
+    FaultSyncRequest fault_sync = 27;
 
     // ---- server -> client (30..59) ----
     ConnResponse conn = 30;
@@ -73,6 +79,14 @@ message Envelope {
     SkillCommandResult skill_command_result = 49;
     // Filtered robot /robot_events notification; never locally fabricated.
     SkillEvent skill_event = 50;
+    // Synchronous reply to one ModeSwitchRequest.
+    ModeSwitchResult mode_switch_result = 51;
+    // Current truth: all currently active faults (realtime list).
+    FaultState fault_state = 52;
+    // Incremental history record push (new/updated occurrence).
+    FaultRecord fault_record = 53;
+    // Synchronous reply to one FaultSyncRequest.
+    FaultSyncResponse fault_sync_response = 54;
   }
 
   reserved 100 to 199;  // reserved for future extensions / experiments

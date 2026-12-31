@@ -33,6 +33,18 @@ if [ "$(stat -c '%u:%G:%a' "$lock")" != "0:robo:660" ]; then
 fi
 
 systemctl daemon-reload || true
+# rp-priv has ReadWritePaths=/run/roboparty; create the shared runtime
+# directory now so an immediate start/upgrade cannot race boot-time creation.
+systemd-tmpfiles --create /usr/lib/tmpfiles.d/roboparty-rp-server.conf ||
+    echo "roboparty-rp-server: systemd-tmpfiles failed; creating /run/roboparty directly" >&2
+install -d -o root -g robo -m 0750 /run/roboparty
+systemctl enable rp-priv.service || true
+if systemctl is-active --quiet rp-priv.service; then
+    systemctl restart rp-priv.service ||
+        echo "roboparty-rp-server: restart failed; check journalctl -u rp-priv" >&2
+else
+    systemctl start rp-priv.service || true
+fi
 systemctl enable rp-server.service || true
 # The bridge is the only publisher on /joy (app route and physical gamepad),
 # so it has to come back after a reimage, not only when someone starts it.

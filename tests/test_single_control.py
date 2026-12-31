@@ -237,6 +237,31 @@ def test_unpaired_device_cannot_acquire_control(tmp_path, monkeypatch):
     assert app.state.control.owner is None
 
 
+def test_same_app_stale_connection_gets_previous_connection_not_released_copy(
+        tmp_path, monkeypatch):
+    app = make_app(tmp_path, monkeypatch)
+    key, subject, _ = _issue_token(app)
+    with TestClient(app) as client:
+        with client.websocket_connect(
+                "/ws", subprotocols=["roboparty.v2.proto"]) as ws_a, \
+             client.websocket_connect(
+                "/ws", subprotocols=["roboparty.v2.proto"]) as ws_b:
+            authenticate_ws(ws_a, key, subject)
+            authenticate_ws(ws_b, key, subject)
+            recv_envelope(ws_a, "conn")
+            recv_envelope(ws_b, "conn")
+            ws_a.send_json({"type": "lease.acquire"})
+            assert recv_json(ws_a, "lease")["status"] == "acquired"
+            ws_b.send_json({"type": "lease.acquire"})
+            busy = recv_json(ws_b, "error")
+            assert busy["code"] == "CONTROL_BUSY"
+            assert busy["reason"] == "CONTROL_BUSY_SAME_APP"
+            assert "message" not in busy
+            assert "takeover" not in busy
+            ws_a.send_json({"type": "heartbeat"})
+            assert recv_json(ws_a, "heartbeat")["type"] == "heartbeat"
+
+
 def test_takeover_confirm_reject_forgery_and_release(tmp_path, monkeypatch):
     app = make_app(tmp_path, monkeypatch)
     key_a, subject_a, _ = _issue_token(app)
@@ -253,14 +278,23 @@ def test_takeover_confirm_reject_forgery_and_release(tmp_path, monkeypatch):
             ws_a.send_json({"type": "lease.acquire"})
             assert recv_json(ws_a, "lease")["status"] == "acquired"
 
-            # B is blocked with a structured busy status, not a vague error,
-            # and A receives a takeover confirmation request.
+            # Normal busy acquire rejects B with the PRD copy and must not
+            # create a takeover request or notify A.
             ws_b.send_json({"type": "lease.acquire"})
             busy = recv_json(ws_b, "error")
             assert busy["code"] == "CONTROL_BUSY"
             assert busy["reason"] == "CONTROL_BUSY_BY_OTHER"
-            assert "释放控制权" in busy["message"]
+            assert "message" not in busy
             assert busy["owner"]["appKeyId"] == subject_a
+            assert "takeover" not in busy
+            ws_a.send_json({"type": "heartbeat"})
+            assert recv_json(ws_a, "heartbeat")["type"] == "heartbeat"
+
+            # Reserved capability: explicit takeover.request still triggers the
+            # confirmation flow for future stages.
+            ws_b.send_json({"type": "takeover.request"})
+            busy = recv_json(ws_b, "error")
+            assert busy["code"] == "CONTROL_BUSY"
             assert busy["takeover"]["status"] == "pending"
             request_id = busy["takeover"]["request_id"]
             assert request_id
@@ -290,7 +324,7 @@ def test_takeover_confirm_reject_forgery_and_release(tmp_path, monkeypatch):
             result_b = recv_json(ws_b, "takeover_result")
             assert result_b["request_id"] == request_id
             assert result_b["status"] == "rejected"
-            assert "未获得控制权" in result_b["message"]
+            assert result_b["role"] == "requester"
             a_result = recv_json(ws_a, "takeover_result")
             assert a_result["status"] == "rejected"
             assert app.state.control.owner is not None
@@ -301,9 +335,9 @@ def test_takeover_confirm_reject_forgery_and_release(tmp_path, monkeypatch):
             ws_b.send_bytes(frame.SerializeToString())
             assert recv_json(ws_b, "error")["code"] == "LEASE_REQUIRED"
 
-            # A second request can be confirmed by A; release only drops
-            # ownership (inference keeps running), then B can acquire.
-            ws_b.send_json({"type": "lease.acquire"})
+            # A second explicit request can be confirmed by A; release only
+            # drops ownership (inference keeps running), then B can acquire.
+            ws_b.send_json({"type": "takeover.request"})
             busy2 = recv_json(ws_b, "error")
             assert busy2["reason"] == "CONTROL_BUSY_BY_OTHER"
             request2 = recv_json(ws_a, "takeover_request")
@@ -348,8 +382,11 @@ def test_takeover_released_on_owner_disconnect_and_timeout_requires_retry(
             ws_a.send_json({"type": "lease.acquire"})
             assert recv_json(ws_a, "lease")["status"] == "acquired"
 
-            # Pending request times out: owner keeps control, B must retry.
+            # Normal busy acquire does not notify A; explicit request can time out.
             ws_b.send_json({"type": "lease.acquire"})
+            busy0 = recv_json(ws_b, "error")
+            assert "takeover" not in busy0
+            ws_b.send_json({"type": "takeover.request"})
             busy = recv_json(ws_b, "error")
             rid = busy["takeover"]["request_id"]
             req_a = recv_json(ws_a, "takeover_request")
@@ -369,7 +406,7 @@ def test_takeover_released_on_owner_disconnect_and_timeout_requires_retry(
 
             # Owner disconnects while another request is pending: B is told
             # it can take over without confirmation.
-            ws_b.send_json({"type": "lease.acquire"})
+            ws_b.send_json({"type": "takeover.request"})
             busy2 = recv_json(ws_b, "error")
             rid2 = busy2["takeover"]["request_id"]
             req_a2 = recv_json(ws_a, "takeover_request")
@@ -400,7 +437,7 @@ def test_takeover_does_not_bypass_software_stop_latch(tmp_path, monkeypatch):
             recv_envelope(ws_b, "conn")
             ws_a.send_json({"type": "lease.acquire"})
             assert recv_json(ws_a, "lease")["status"] == "acquired"
-            ws_b.send_json({"type": "lease.acquire"})
+            ws_b.send_json({"type": "takeover.request"})
             busy = recv_json(ws_b, "error")
             rid = busy["takeover"]["request_id"]
             recv_json(ws_a, "takeover_request")

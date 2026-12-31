@@ -48,7 +48,7 @@ TERMINAL_SESSION_ERRORS = {
 
 def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
              jwt_ttl_s: int = 900, software_sn_path: Path, lamp=None, notices=None,
-             lease=None):
+             lease=None, faults=None):
     pair_attempts: dict[str, list] = {}
     color_timers: dict[str, asyncio.Task] = {}
     color_state: dict = {"active": None}
@@ -108,20 +108,21 @@ def register(app, *, pairing, board_identity, tls_cfg, tls_spki, jwt_key,
 
     async def _emit_block_warning(exc: PairingError) -> None:
         alert = getattr(exc, "alert", None)
-        if exc.code != "PAIR_BLOCKED" or not alert or notices is None:
+        if exc.code != "PAIR_BLOCKED" or not alert or (notices is None and faults is None):
             return
-        key_id = str(alert.get("appKeyId", ""))
-        failures = alert.get("failureCount", "?")
-        seconds = alert.get("blockSeconds", 0)
-        text = (f"安全警告：历史配对异常，掌机公钥 {key_id} 因累计 {failures} 次"
-                f"配对验证失败已被禁止配对 {seconds} 秒，请确认现场设备安全")
-        await notices.emit(
-            notice_codes.PAIRING_BLOCK_WARNING,
-            severity="warning",
-            text=text,
-            fields={key: str(value) for key, value in alert.items()},
-            once=True,
-        )
+        fields = {key: str(value) for key, value in alert.items()}
+        if notices is not None:
+            await notices.emit(
+                notice_codes.PAIRING_BLOCK_WARNING,
+                severity="warning",
+                fields=fields,
+                once=True,
+            )
+        if faults is not None:
+            try:
+                await faults.on_pairing_block_warning(fields)
+            except Exception as exc:
+                logger.warning("pairing block fault record failed: %s", exc)
 
     def _rate_limited(request: Request) -> bool:
         client = request.client.host if request.client else "unknown"

@@ -117,6 +117,30 @@ def test_skill_state_service_filters_to_allowed_motion_and_passes_robot_values()
     asyncio.run(run())
 
 
+def test_skill_state_service_includes_per_policy_limits():
+    async def run():
+        catalog = await _catalog()
+        service = SkillStateService(
+            catalog=catalog,
+            policy_limits_provider=lambda: [
+                ("default", (-0.4, 0.6, -0.4, 0.4, -0.8, 0.8)),
+                {"policy": "amp", "clip_cmd": [-0.5, 2.0, -0.6, 0.6, -1.57, 1.57]},
+            ],
+        )
+        state = service.snapshot().skill_state
+        limits = {item.policy: list(item.clip_cmd) for item in state.policy_limits}
+        assert limits["default"] == pytest.approx([-0.4, 0.6, -0.4, 0.4, -0.8, 0.8])
+        assert limits["amp"] == pytest.approx([-0.5, 2.0, -0.6, 0.6, -1.57, 1.57])
+
+        def broken():
+            raise OSError("disk gone")
+
+        service.set_policy_limits_provider(broken)
+        assert list(service.snapshot().skill_state.policy_limits) == []
+
+    asyncio.run(run())
+
+
 def test_skill_state_service_ignores_bad_payloads_and_defaults_to_empty():
     service = SkillStateService(catalog=SimpleNamespace(allowed_ids=set()))
     assert service.snapshot().skill_state.state == ""

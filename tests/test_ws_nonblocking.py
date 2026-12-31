@@ -270,7 +270,7 @@ def test_slow_policy_start_keeps_heartbeat_control_and_lease_alive(app):
         assert client.portal.call(lambda: app.state.control.owner) is not None
         policy.release_start.set()
         result = recv_body(ws, "policy_response")
-        assert result.policy_response.name == "beyondmimic"
+        assert result.policy_response.name == "app"
         assert result.policy_response.state == responses_pb2.PolicyResponse.STATE_RUNNING
 
 
@@ -326,16 +326,16 @@ def test_policy_lifecycle_is_serialized_in_background(app):
             commands_pb2.PolicyCommand.ACTION_START, "two").SerializeToString())
 
         assert not policy.second_start_entered.wait(0.15)
-        assert policy.starts == ["one"]
+        assert policy.starts == ["app"]
         assert policy.max_active == 1
 
         policy.release_start.set()
         first = recv_body(ws, "policy_response")
-        assert first.policy_response.name == "one"
+        assert first.policy_response.name == "app"
         assert first.policy_response.state == responses_pb2.PolicyResponse.STATE_RUNNING
         assert policy.second_start_entered.wait(1.0)
         second = recv_body(ws, "policy_response")
-        assert second.policy_response.name == "two"
+        assert second.policy_response.name == "app"
         assert policy.max_active == 1
 
 
@@ -361,7 +361,7 @@ def test_concurrent_policy_start_and_stop_are_serialized(app):
 
         policy.release_start.set()
         started = recv_body(ws, "policy_response")
-        assert started.policy_response.name == "one"
+        assert started.policy_response.name == "app"
         assert started.policy_response.state == responses_pb2.PolicyResponse.STATE_RUNNING
         assert policy.stop_entered.wait(1.0)
         assert policy.max_active == 1

@@ -16,6 +16,8 @@ import time
 from dataclasses import dataclass
 from typing import Mapping, Optional
 
+from ..protocol import INFERENCE_POLICY
+
 logger = logging.getLogger("rp_server.mock")
 
 _DEFAULT_MOTOR_IDS = list(range(1, 13))
@@ -280,7 +282,7 @@ class MockPolicyDriver:
     """Policy lifecycle stub; never spawns a ROS 2 process."""
 
     def __init__(self, default_policy: str = "") -> None:
-        self._default_policy = str(default_policy or "").strip()
+        self._default_policy = INFERENCE_POLICY
         self._running = False
         self._name = "none"
         self.state = "STOPPED"
@@ -298,13 +300,7 @@ class MockPolicyDriver:
         return self._name
 
     async def start(self, name: str = "") -> bool:
-        policy = str(name or "").strip() or self._default_policy
-        if not policy:
-            self._running = False
-            self.state = "FAIL"
-            self.message = "no policy configured"
-            self.updated_at_ms = int(time.time() * 1000)
-            return False
+        policy = INFERENCE_POLICY
         self._name = policy
         self._running = True
         self.state = "RUNNING"

@@ -25,9 +25,11 @@ DEFAULT_ERROR_HZ = 10
 
 class MotorStateSource:
     def __init__(self, motors, mock: bool = False,
-                 state_hz: int = DEFAULT_STATE_HZ, error_hz: int = DEFAULT_ERROR_HZ):
+                 state_hz: int = DEFAULT_STATE_HZ, error_hz: int = DEFAULT_ERROR_HZ,
+                 on_sample=None):
         self._motors = motors
         self._mock = mock
+        self._on_sample = on_sample
         self.state_period = 1.0 / max(state_hz, 1)
         self.sample_period = min(self.state_period, 1.0 / max(error_hz, 1))
         self.last_states: list[dict] = []
@@ -59,6 +61,14 @@ class MotorStateSource:
         was_reporting_states = True
         while True:
             states = self.sample()
+            callback = self._on_sample
+            if callback is not None:
+                try:
+                    result = callback(states)
+                    if hasattr(result, "__await__"):
+                        await result
+                except Exception as exc:
+                    logger.warning("motor state observer failed: %s", exc)
             now = time.monotonic()
             if now >= next_state:
                 if states:

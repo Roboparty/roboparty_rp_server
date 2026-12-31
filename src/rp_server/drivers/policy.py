@@ -16,12 +16,12 @@ import time
 import uuid
 from pathlib import Path
 
-from ..protocol import notices as codes
+from ..protocol import INFERENCE_POLICY, notices as codes
 
 logger = logging.getLogger("rp_server.policy")
 
-# ROS 2 package names use underscores. {policy} is replaced with the validated
-# PolicyCommand.name before launching.
+# ROS 2 package names use underscores. {policy} is always replaced with the
+# fixed inference suite name; clients cannot select another suite.
 DEFAULT_LAUNCH_CMD = "ros2 launch roboparty_inference inference.launch.py robot:=rpo policy:={policy}"
 _POLICY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -64,7 +64,7 @@ class PolicyDriver:
         self._notice_cb = notice_cb
         self._status_cb = status_cb
         self._start_blocked = start_blocked
-        self._default_policy = str(default_policy or "").strip()
+        self._default_policy = INFERENCE_POLICY
         self._probe_interval_s = float(probe_interval_s)
         self._probe_task = None
         self._probe_lost = False
@@ -140,34 +140,25 @@ class PolicyDriver:
         self._updated_at_ms = int(time.time() * 1000)
         await self._sync_status()
 
-        policy = str(name or "").strip() or self._default_policy
-        if not policy:
-            return await self._fail_start(
-                "no policy configured",
-                "推理启动失败：未指定策略，且未配置 robot.auto_start_policy",
-                reason="no_policy")
+        policy = INFERENCE_POLICY
         if not _POLICY_NAME.fullmatch(policy):
-            logger.error("invalid policy name: %r", name, extra={"event_type": "policy"})
             return await self._fail_start(
-                "invalid policy name", f"推理启动失败：policy 名称非法（{name!r}）")
+                "invalid policy name", reason_code="5")
         if self._start_blocked is not None and self._start_blocked():
             # 急停闩锁对**所有**启动入口生效（WS、/debug、开机自启），不靠调用方各查一遍。
             return await self._fail_start(
-                "software stop latched", "推理启动失败：急停闩锁中，请先解除",
-                reason="estopped")
+                "software stop latched", reason_code="1")
         if self._lock_path and not self._developer_mode:
             # A just-crashed inference releases its lock a few seconds later;
             # an operator restart should wait for it instead of failing once.
             if not await self._wait_for_lock():
                 return await self._fail_start(
-                    "control lock busy", "推理启动失败：控制锁被占用",
-                    reason="control_lock")
+                    "control lock busy", reason_code="2")
         if self._proc is None and self._instance_check is not None and self._instance_check():
             # PRD: repeated start returns the existing instance or an explicit
             # conflict; never kill an existing inference just to restart it.
             return await self._fail_start(
-                "inference instance already running", "推理启动失败：已有推理实例在运行",
-                reason="instance_exists")
+                "inference instance already running", reason_code="3")
 
         self.session_id = uuid.uuid4().hex
         self._started_at = time.time()
@@ -212,8 +203,7 @@ class PolicyDriver:
             self._close_log()
             logger.error("policy start failed: %s", exc, extra={"event_type": "policy"})
             return await self._fail_start(
-                "start failed", f"推理启动失败：{exc}",
-                reason="start_error", error=str(exc))
+                "start failed", reason_code="6")
 
         if self._lock_path and not self._developer_mode:
             await asyncio.sleep(0.5)
@@ -223,8 +213,7 @@ class PolicyDriver:
                 self._proc = None
                 self._name = ""
                 return await self._fail_start(
-                    "control lock busy", "推理启动失败：控制锁被占用",
-                    reason="control_lock")
+                    "control lock busy", reason_code="2")
 
         if self._ready_check is not None and not await self._wait_ready():
             logger.error("policy readiness failed: %s", policy, extra={"event_type": "policy"})
@@ -232,28 +221,26 @@ class PolicyDriver:
             self._proc = None
             self._name = ""
             return await self._fail_start(
-                "readiness probe failed", "推理启动失败：就绪服务未在超时内出现",
-                reason="readiness")
+                "readiness probe failed", reason_code="4")
         self._starting = False
         self._ready_reached = True
         self._message = "ready"
         self._updated_at_ms = int(time.time() * 1000)
         self._emit("running")
-        await self._notify(codes.INFERENCE_STARTED, "info",
-                           f"推理已启动（{policy}）", policy=policy)
+        await self._notify(codes.INFERENCE_STARTED, "info")
         await self._sync_status()
         if self._ready_check is not None and self._probe_interval_s > 0:
             self._probe_task = asyncio.create_task(self._probe_loop(self._proc))
         return True
 
-    async def _fail_start(self, message: str, text: str, **extra) -> bool:
+    async def _fail_start(self, message: str, **extra) -> bool:
         """Record a failed start, tell the pad, and always return False."""
         self._starting = False
         self._failed = True
         self._message = message
         self._updated_at_ms = int(time.time() * 1000)
         self._emit("failed", **extra)
-        await self._notify(codes.INFERENCE_START_FAILED, "error", text)
+        await self._notify(codes.INFERENCE_START_FAILED, "error", **extra)
         await self._sync_status()
         return False
 
@@ -293,12 +280,8 @@ class PolicyDriver:
             # "exited" notice for a process that never ran is noise.
             await self._sync_status()
             return
-        reason = self._tail_reason()
         duration = round(time.time() - self._started_at, 1) if self._started_at else 0
-        text = f"推理已退出（code {code}，运行 {duration}s）"
-        if reason:
-            text += f"：{reason}"
-        await self._notify(codes.INFERENCE_EXITED, "error", text,
+        await self._notify(codes.INFERENCE_EXITED, "error",
                            exit_code=code, duration_s=duration)
         await self._sync_status()
         self._close_log()
@@ -365,7 +348,7 @@ class PolicyDriver:
         self._stopping = False
         self._message = "stopped"
         self._updated_at_ms = int(time.time() * 1000)
-        await self._notify(codes.INFERENCE_STOPPED, "info", "推理已停止")
+        await self._notify(codes.INFERENCE_STOPPED, "info")
         await self._sync_status()
         self._emit("stopped", exit_code=self._exit_code,
                    duration_s=round(time.time() - self._started_at, 3))
@@ -407,12 +390,12 @@ class PolicyDriver:
             except Exception as exc:
                 logger.warning("inference lifecycle callback failed: %s", exc)
 
-    async def _notify(self, code: str, severity: str, text: str, **fields) -> None:
+    async def _notify(self, code: str, severity: str, **fields) -> None:
         callback = self._notice_cb
         if callback is None:
             return
         try:
-            await callback(code, severity=severity, text=text, fields=fields)
+            await callback(code, severity=severity, fields=fields)
         except Exception as exc:
             logger.warning("inference notice failed: %s", exc)
 
@@ -457,15 +440,12 @@ class PolicyDriver:
             if ready:
                 if self._probe_lost:
                     self._probe_lost = False
-                    await self._notify(codes.INFERENCE_RECOVERED, "info",
-                                       "推理服务已恢复")
+                    await self._notify(codes.INFERENCE_RECOVERED, "info")
                     await self._sync_status()
                 continue
             if not self._probe_lost:
                 self._probe_lost = True
-                await self._notify(
-                    codes.INFERENCE_LOST, "warning",
-                    "推理进程还在，但就绪服务已失联，请检查推理节点")
+                await self._notify(codes.INFERENCE_LOST, "warning")
                 await self._sync_status()
 
     def _close_log(self) -> None:

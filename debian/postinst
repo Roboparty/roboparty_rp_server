@@ -15,10 +15,21 @@ install -d -o robo -g robo -m 0700 /etc/rp-server/auth ||
     echo "roboparty-rp-server: cannot create /etc/rp-server/auth for robo" >&2
 chown -R robo:robo /etc/rp-server/auth ||
     echo "roboparty-rp-server: cannot hand /etc/rp-server/auth to robo" >&2
-# A root-era instance may have created this lock with 0640 root:root; robo has
-# to open the same inode, so hand it over instead of replacing the file.
-if [ -f /dev/shm/roboparty-control.lock ] && [ ! -L /dev/shm/roboparty-control.lock ]; then
-    chown robo:robo /dev/shm/roboparty-control.lock || true
+# TUI uses O_CREAT as root. In sticky /dev/shm, protected_regular rejects a
+# robo-owned file. Apply the boot rule in place so an existing flock survives.
+lock=/dev/shm/roboparty-control.lock
+if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+    echo "roboparty-rp-server: unexpected control lock type: $lock" >&2
+    exit 1
+fi
+if [ -e "$lock" ] && [ "$(stat -c %h "$lock")" != 1 ]; then
+    echo "roboparty-rp-server: refusing a multiply linked control lock" >&2
+    exit 1
+fi
+systemd-tmpfiles --create /usr/lib/tmpfiles.d/roboparty-control.conf
+if [ "$(stat -c '%u:%G:%a' "$lock")" != "0:robo:660" ]; then
+    echo "roboparty-rp-server: expected root:robo 0660 on $lock" >&2
+    exit 1
 fi
 
 systemctl daemon-reload || true

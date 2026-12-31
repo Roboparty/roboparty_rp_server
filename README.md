@@ -3,8 +3,7 @@
 [中文版](README_cn.md) | English
 
 Protobuf (`roboparty.v1`) gateway for RK3588 robots with authenticated
-WebSocket/HTTP control and telemetry. Source code and configuration are the
-source of truth; this README is only a map.
+WebSocket/HTTP control and telemetry.
 
 Frontend UI: [Roboparty/roboparty_example](https://github.com/Roboparty/roboparty_example)
 
@@ -17,10 +16,10 @@ src/rp_server/transport/  HTTP / WS / serial / Bluetooth / UDP transports
 src/rp_server/drivers/    motors / IMU / joystick / policy drivers
 ```
 
-Every message is a `roboparty.v1.Envelope`. Bindings are generated from
-`proto/` by `scripts/gen_proto.sh` and committed; CI fails on drift.
+Bindings are generated from `proto/` by `scripts/gen_proto.sh` and committed;
+CI fails on drift.
 
-## Where to Look
+## Repository Map
 
 | Topic | Source of truth |
 |-------|-----------------|
@@ -32,12 +31,6 @@ Every message is a `roboparty.v1.Envelope`. Bindings are generated from
 | Packaging | `debian/` |
 | Scripts | `scripts/` (run with `--help`) |
 | Tests | `tests/` |
-
-## Quick Start (mock mode)
-
-```bash
-scripts/dev_run.sh --mock --port 9000
-```
 
 ## Build and Install (deb)
 

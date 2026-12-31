@@ -3,7 +3,7 @@
 中文 | [English](README.md)
 
 面向 RK3588 机器人的 Protobuf（`roboparty.v1`）网关，提供带鉴权的
-WebSocket/HTTP 控制与遥测。代码和配置是唯一真源，本 README 只做入口索引。
+WebSocket/HTTP 控制与遥测。
 
 前端 UI：[Roboparty/roboparty_example](https://github.com/Roboparty/roboparty_example)
 
@@ -16,10 +16,9 @@ src/rp_server/transport/  HTTP / WS / 串口 / 蓝牙 / UDP 传输
 src/rp_server/drivers/    电机 / IMU / 手柄 / 策略驱动
 ```
 
-所有消息都是 `roboparty.v1.Envelope`。绑定由 `scripts/gen_proto.sh` 从
-`proto/` 生成并提交；CI 检查生成结果是否漂移。
+绑定由 `scripts/gen_proto.sh` 从 `proto/` 生成并提交；CI 检查生成结果是否漂移。
 
-## 去哪里看
+## 仓库导航
 
 | 主题 | 真源 |
 |------|------|
@@ -31,12 +30,6 @@ src/rp_server/drivers/    电机 / IMU / 手柄 / 策略驱动
 | 打包 | `debian/` |
 | 脚本 | `scripts/`（用法看 `--help`） |
 | 测试 | `tests/` |
-
-## 快速开始（mock 模式）
-
-```bash
-scripts/dev_run.sh --mock --port 9000
-```
 
 ## 构建与安装（deb）
 

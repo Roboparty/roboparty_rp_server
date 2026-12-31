@@ -50,7 +50,7 @@ async def send_text_error(ws, code: str, message: str) -> bool:
 
 def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions,
              hardware_ready, notices=None, status=None, skills=None,
-             skill_state=None):
+             skill_state=None, faults=None):
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket):
         subprotocols = ws.scope.get("subprotocols") or []
@@ -141,6 +141,10 @@ def register(app, *, access, pairing, jwt_key, jwt_ttl_s, telemetry, sessions,
                 # Latest filtered robot snapshot; later 5 Hz updates arrive via
                 # the telemetry broadcast queue.
                 await ws.send_bytes(CODEC.encode(skill_state.snapshot()))
+            if faults is not None:
+                # Realtime fault truth first; history is pulled by the client
+                # with fault_sync (since_seq cursor), records also stream in.
+                await ws.send_bytes(CODEC.encode(faults.snapshot_envelope()))
             if notices is not None:
                 # One-shot notices (e.g. the pair-ban history warning) go to
                 # the next authenticated connection once, as a fresh banner.

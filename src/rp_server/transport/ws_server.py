@@ -48,6 +48,7 @@ def create_app(config: dict) -> FastAPI:
     app.state.rp = rt.rp
     app.state.tui = rt.tui
     app.state.notices = rt.notices
+    app.state.faults = rt.faults
     app.state.status = rt.status
     app.state.skills = rt.skills
     app.state.skill_state = rt.skill_state
@@ -69,7 +70,8 @@ def create_app(config: dict) -> FastAPI:
     async def _resync_snapshots(_session):
         # Re-send current truth snapshots; stale/missing flags stay truthful.
         await rt.skill_state.check_stale()
-        return [rt.status.snapshot(), rt.skill_state.snapshot()]
+        return [rt.status.snapshot(), rt.skill_state.snapshot(),
+                rt.faults.snapshot_envelope()]
 
     sessions = ControlSessions(
         handler=rt.handler, lease=rt.lease, access=rt.access,
@@ -78,7 +80,8 @@ def create_app(config: dict) -> FastAPI:
         takeover_timeout_s=takeover_timeout_s,
         now=control_cfg.get("takeover_clock") or time.monotonic,
         resync=_resync_snapshots,
-        protect_state=rt.skill_state.set_protect_state)
+        protect_state=rt.skill_state.set_protect_state,
+        faults=rt.faults)
 
     def hardware_ready() -> bool:
         rt.hardware_status["imu"] = rt.imu.ready
@@ -133,6 +136,8 @@ def create_app(config: dict) -> FastAPI:
             logger.info("required hardware ready: %s", ", ".join(rt.required_hardware))
         await rt.telemetry.start()
         await rt.bridge.start()
+        app.state.fault_retry_task = asyncio.create_task(
+            rt.faults.run_retry_loop(5.0), name="fault-retry")
         stale_tick_s = float((config.get("skill", {}) or {}).get("stale_tick_s", 0.1))
         app.state.skill_stale_task = asyncio.create_task(
             rt.skill_state.run_watchdog(stale_tick_s), name="skill-stale-watchdog")
@@ -181,9 +186,16 @@ def create_app(config: dict) -> FastAPI:
         if stale_task is not None:
             stale_task.cancel()
             await asyncio.gather(stale_task, return_exceptions=True)
+        fault_retry = getattr(app.state, "fault_retry_task", None)
+        if fault_retry is not None:
+            fault_retry.cancel()
+            await asyncio.gather(fault_retry, return_exceptions=True)
         await rt.route.stop()
         await rt.bridge.stop()
         try:
+            # A normal service shutdown is not an operator "software stop
+            # failed" fault (inference may already have exited).
+            rt.lease.fault_cb = None
             await rt.lease.stop()
         except Exception as exc:
             # A policy that already died makes the stop unconfirmed; that must
@@ -205,6 +217,10 @@ def create_app(config: dict) -> FastAPI:
         rt.segment_recorder.close()
         if rt.policy.running:
             await rt.policy.stop()
+        try:
+            rt.faults.close()
+        except Exception as exc:
+            logger.warning("fault store close failed: %s", exc)
         await rt.miio.stop()
         rt.joy.deinit()
         rt.imu.deinit()
@@ -219,7 +235,7 @@ def create_app(config: dict) -> FastAPI:
                            policy=rt.policy, joy=rt.joy, telemetry=rt.telemetry,
                            motor_errors=rt.board_info.motor_errors,
                            notices=rt.notices, status=rt.status, lease=rt.lease,
-                           default_policy=rt.default_policy)
+                           default_policy=rt.default_policy, faults=rt.faults)
     about_routes.register(app, board_identity=rt.board_info.identity,
                           board_about=rt.board_about,
                           hardware_status=rt.hardware_status,
@@ -230,7 +246,8 @@ def create_app(config: dict) -> FastAPI:
                             tls_cfg=rt.tls_cfg, tls_spki=rt.tls_spki,
                             jwt_key=rt.jwt_key, jwt_ttl_s=rt.jwt_ttl_s,
                             software_sn_path=rt.software_sn_path,
-                            lamp=rt.leds, notices=rt.notices, lease=rt.lease)
+                            lamp=rt.leds, notices=rt.notices, lease=rt.lease,
+                            faults=rt.faults)
     tui_routes.register(app, tui=rt.tui)
     wifi_routes.register(app, wifi=app.state.wifi)
     json_endpoint.register(app, access=rt.access, pairing=rt.pairing, jwt_key=rt.jwt_key,
@@ -240,6 +257,6 @@ def create_app(config: dict) -> FastAPI:
                             jwt_ttl_s=rt.jwt_ttl_s, telemetry=rt.telemetry,
                             sessions=sessions, hardware_ready=hardware_ready,
                             notices=rt.notices, status=rt.status, skills=rt.skills,
-                            skill_state=rt.skill_state)
+                            skill_state=rt.skill_state, faults=rt.faults)
 
     return app

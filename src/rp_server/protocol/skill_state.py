@@ -70,9 +70,24 @@ class SkillStateService:
         self._bridge_down = False
         self._started_at = self._clock()
         self._protect_state = ""
+        self._protect_cb = None
 
     def attach(self, broadcast) -> None:
         self._broadcast = broadcast
+
+    def set_protect_callback(self, callback) -> None:
+        self._protect_cb = callback
+
+    async def _notify_protect(self, state: str) -> None:
+        callback = self._protect_cb
+        if callback is None:
+            return
+        try:
+            result = callback(state)
+            if hasattr(result, "__await__"):
+                await result
+        except Exception as exc:
+            logger.warning("protect-state callback failed: %s", exc)
 
     def set_policy_limits_provider(self, provider: Optional[Callable[[], list]]) -> None:
         self._policy_limits_provider = provider
@@ -114,6 +129,7 @@ class SkillStateService:
         if normalized == self._protect_state:
             return False
         self._protect_state = normalized
+        await self._notify_protect(normalized)
         await self._broadcast_current()
         return True
 
@@ -374,6 +390,7 @@ class SkillStateService:
         raw_protect = str(
             raw.get("protect_state") or raw.get("protection_state") or ""
         ).strip().lower()
+        previous_protect = self._protect_state
         if raw_protect in ("protecting", "disabled", "protect_failed", "unknown"):
             self._protect_state = raw_protect
         if self._protect_state in ("protecting", "protect_failed") and raw_state == "disabled":
@@ -382,6 +399,8 @@ class SkillStateService:
             "enabled", "reset", "inference"
         ):
             self._protect_state = ""
+        if self._protect_state != previous_protect:
+            await self._notify_protect(self._protect_state)
         if not replayed:
             self._last_received = self._clock()
             self._bridge_down = False

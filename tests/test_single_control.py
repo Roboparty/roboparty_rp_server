@@ -255,8 +255,8 @@ def test_same_app_stale_connection_gets_previous_connection_not_released_copy(
             ws_b.send_json({"type": "lease.acquire"})
             busy = recv_json(ws_b, "error")
             assert busy["code"] == "CONTROL_BUSY"
-            assert busy["reason"] == "CONTROL_BUSY_BY_OTHER"
-            assert busy["message"] == "上一次连接尚未释放，请稍后重试"
+            assert busy["reason"] == "CONTROL_BUSY_SAME_APP"
+            assert "message" not in busy
             assert "takeover" not in busy
             ws_a.send_json({"type": "heartbeat"})
             assert recv_json(ws_a, "heartbeat")["type"] == "heartbeat"
@@ -284,7 +284,7 @@ def test_takeover_confirm_reject_forgery_and_release(tmp_path, monkeypatch):
             busy = recv_json(ws_b, "error")
             assert busy["code"] == "CONTROL_BUSY"
             assert busy["reason"] == "CONTROL_BUSY_BY_OTHER"
-            assert busy["message"] == "该机器人正在被其他终端控制，请先在该终端结束控制并断开连接。"
+            assert "message" not in busy
             assert busy["owner"]["appKeyId"] == subject_a
             assert "takeover" not in busy
             ws_a.send_json({"type": "heartbeat"})
@@ -324,7 +324,7 @@ def test_takeover_confirm_reject_forgery_and_release(tmp_path, monkeypatch):
             result_b = recv_json(ws_b, "takeover_result")
             assert result_b["request_id"] == request_id
             assert result_b["status"] == "rejected"
-            assert "未获得控制权" in result_b["message"]
+            assert result_b["role"] == "requester"
             a_result = recv_json(ws_a, "takeover_result")
             assert a_result["status"] == "rejected"
             assert app.state.control.owner is not None

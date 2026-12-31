@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-3.0
+// Copyright (C) 2026 RoboParty
+//
+// Fault reports: current (realtime) fault state and append-only history.
+//
+// `FaultState` is a truth snapshot ("what is broken now"), derived from live
+// state, never persisted and carries no ids. `FaultRecord` is an append-only
+// history entry written when a fault occurs; `seq` is a monotonic change
+// sequence so a reconnecting client can pull everything it missed.
+
+syntax = "proto3";
+
+package roboparty.v1;
+
+import "roboparty/v1/status.proto";
+
+enum FaultSeverity {
+  FAULT_SEVERITY_UNSPECIFIED = 0;
+  // Affects control or safety: popup + status bar + history + lock motion.
+  FAULT_SEVERITY_LEVEL1 = 1;
+  // Does not affect control: history + realtime list only, no popup.
+  FAULT_SEVERITY_LEVEL2 = 2;
+  // Normal log only; never stored in fault history.
+  FAULT_SEVERITY_LEVEL3 = 3;
+}
+
+// One currently-active fault (merged by code on the server).
+message FaultItem {
+  // "server" (robot-side rp_server) or "app" (handheld-local, never sent by server).
+  string source = 1;
+  string robot_id = 2;
+  string code = 3;
+  FaultSeverity severity = 4;
+  reserved 5, 6;  // was name/text; display copy is resolved client-side.
+  // Aggregated detail fields, e.g. count / detail_keys / motor_ids.
+  repeated Field fields = 7;
+}
+
+// Current truth: all active faults right now. Pushed on connect and changes.
+message FaultState {
+  repeated FaultItem items = 1;
+  uint64 updated_at_ms = 2;
+}
+
+// One append-only history occurrence (split per concrete entity, e.g. motor_id).
+message FaultRecord {
+  uint64 id = 1;
+  // Monotonic change sequence; bumps on insert and on in-place updates
+  // (e.g. disconnect escalation / duration backfill).
+  uint64 seq = 2;
+  string source = 3;
+  string robot_id = 4;
+  string code = 5;
+  FaultSeverity severity = 6;
+  reserved 7, 8;  // was name/text; display copy is resolved client-side.
+  repeated Field fields = 9;
+  uint64 at_ms = 10;
+  uint64 updated_at_ms = 11;
+}
+
+// Incremental history sync request (client -> server).
+message FaultSyncRequest {
+  uint64 since_seq = 1;
+  uint32 limit = 2;
+}
+
+// Incremental history sync response (server -> client).
+message FaultSyncResponse {
+  repeated FaultRecord records = 1;
+  uint64 next_seq = 2;
+  bool has_more = 3;
+  uint64 server_seq = 4;
+}

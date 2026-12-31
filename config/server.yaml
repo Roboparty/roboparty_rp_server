@@ -70,6 +70,11 @@ wifi:
   # 留空使用 /run/roboparty/rp-priv.sock；两侧可用 RP_PRIV_SOCKET 覆盖。
   priv_socket: ""
 
+# 故障记录（SQLite 状态库 <state_dir>/rp_server.sqlite3 内的 faults 表）
+fault:
+  retention_days: 30      # 历史故障保留天数
+  max_rows: 10000         # 历史故障最大条数（超出清理最旧）
+
 # 日志配置
 logging:
   level: "INFO"           # 日志级别: DEBUG/INFO/WARNING/ERROR/CRITICAL

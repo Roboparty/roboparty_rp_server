@@ -13,6 +13,7 @@ Each source lives in its own module:
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from typing import Optional
 
@@ -22,14 +23,17 @@ from .imu import ImuSource
 from .motor_errors import MotorErrorSource
 from .motors import MotorStateSource
 
+logger = logging.getLogger("rp_server.telemetry")
+
 
 class TelemetryMonitor:
 
     def __init__(self, imu, bms, motors, config: dict, mock: bool = False,
-                 recorder=None):
+                 recorder=None, observer=None, on_motor_states=None):
         tcfg = config.get("telemetry", {})
         self.clients: set[asyncio.Queue] = set()
         self.recorder = recorder
+        self.observer = observer
         self._ws_intervals = {
             "imu": 1 / max(1, tcfg.get("imu_ws_hz", 10)),
             "battery": 1 / max(1, tcfg.get("battery_ws_hz", 1)),
@@ -38,7 +42,8 @@ class TelemetryMonitor:
         self._imu_source = ImuSource(imu, mock, tcfg.get("imu_hz", 50))
         self._battery_source = BatterySource(bms, mock, tcfg.get("battery_hz", 50))
         self._motor_source = MotorStateSource(
-            motors, mock, tcfg.get("motor_hz", 1), tcfg.get("error_hz", 10))
+            motors, mock, tcfg.get("motor_hz", 1), tcfg.get("error_hz", 10),
+            on_sample=on_motor_states)
         self._error_source = MotorErrorSource(
             self._motor_source, tcfg.get("error_hz", 10))
         self._tasks: list[asyncio.Task] = []
@@ -77,6 +82,13 @@ class TelemetryMonitor:
     async def broadcast(self, msg: Envelope):
         if self.recorder is not None:
             self.recorder.record(msg)
+        if self.observer is not None:
+            try:
+                result = self.observer(msg)
+                if hasattr(result, "__await__"):
+                    await result
+            except Exception as exc:
+                logger.warning("telemetry observer failed: %s", exc)
         body = msg.WhichOneof("body")
         if body in self._ws_intervals:
             now = time.monotonic()

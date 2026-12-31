@@ -23,7 +23,7 @@ def test_notice_ring_is_monotonic_and_bounded():
     async def run():
         log = NoticeLog(capacity=3)
         for i in range(5):
-            await log.emit("CODE", text=str(i))
+            await log.emit("CODE", fields={"i": str(i)})
         assert log.last_seq == 5
         tail = [env.notice.seq for env in log.tail(0)]
         assert tail == [3, 4, 5]
@@ -36,8 +36,7 @@ def test_notice_history_survives_restart(tmp_path):
         path = tmp_path / "events.json"
         first = NoticeLog(path=path)
         await first.emit(codes.INFERENCE_EXITED, severity="error",
-                         text="推理已退出", sticky=True,
-                         fields={"exit_code": 1})
+                         sticky=True, fields={"exit_code": 1})
         second = NoticeLog(path=path)
         assert second.last_seq == 1
         (env,) = second.tail(0)
@@ -212,7 +211,7 @@ def test_once_notice_survives_restart_and_is_delivered_once(tmp_path):
         path = tmp_path / "events.json"
         log = NoticeLog(path=path)
         env = await log.emit(codes.PAIRING_BLOCK_WARNING, severity="warning",
-                             text="pairing anomaly", once=True)
+                             fields={"failureCount": "6"}, once=True)
         assert log.tail(0) == []
         reloaded = NoticeLog(path=path)
         claimed = await reloaded.claim_pending()
@@ -229,7 +228,7 @@ def test_once_notice_survives_restart_and_is_delivered_once(tmp_path):
         assert await after.claim_pending() == []
         assert after.tail(0) == []
         # Ordinary notices keep their normal replay behaviour.
-        await after.emit("NORMAL", text="ok")
+        await after.emit("NORMAL")
         assert [item.notice.code for item in after.tail(0)] == ["NORMAL"]
     asyncio.run(run())
 

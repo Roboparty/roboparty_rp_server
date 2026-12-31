@@ -39,7 +39,7 @@ class ControlSessions:
     def __init__(self, *, handler, lease, access, pairing=None,
                  skill_service=None, mode_service=None,
                  takeover_timeout_s: float = TAKEOVER_TIMEOUT_S,
-                 now=time.monotonic, resync=None, protect_state=None):
+                 now=time.monotonic, resync=None, protect_state=None, faults=None):
         self._handler = handler
         self._lease = lease
         self._access = access
@@ -48,6 +48,7 @@ class ControlSessions:
         self._mode_service = mode_service
         self._resync = resync
         self._protect_state = protect_state
+        self._faults = faults
         self._takeover_timeout_s = float(takeover_timeout_s)
         self._now = now
         self._holders: set = set()
@@ -186,9 +187,6 @@ class ControlSessions:
             "from_device_name": req.get("fromDeviceName", ""),
             "from_device": req.get("fromDeviceName", "") or req.get("fromAppKeyId", ""),
             "expires_in_ms": remaining_ms,
-            "message": (
-                f"掌机 {req.get('fromDeviceName') or req.get('fromAppKeyId') or '另一台设备'} "
-                "请求接管控制权，请确认是否让出控制"),
         }
 
     async def _expire_takeover(self) -> None:
@@ -201,22 +199,22 @@ class ControlSessions:
         rid = req["requestId"]
         await self._send(req["fromSession"], {
             "type": "takeover_result", "request_id": rid, "status": "expired",
-            "message": "接管确认请求已超时；请先在上一个掌机上释放控制权后再重试",
+            "reason": "timeout",
         })
         await self._send(req["toSession"], {
             "type": "takeover_result", "request_id": rid, "status": "expired",
-            "message": "接管确认请求已超时",
+            "reason": "timeout",
         })
 
     async def _cancel_takeover_from(self, session: str, status: str,
-                                     message: str) -> None:
+                                     reason: str) -> None:
         req = self._takeover
         if req is None or req["fromSession"] != session:
             return
         self._takeover = None
         await self._send(req["toSession"], {
             "type": "takeover_result", "request_id": req["requestId"],
-            "status": status, "message": message,
+            "status": status, "reason": reason,
         })
 
     async def _owner_released(self, session: str, reason: str) -> None:
@@ -228,7 +226,6 @@ class ControlSessions:
         await self._send(req["fromSession"], {
             "type": "takeover_result", "request_id": req["requestId"],
             "status": "released", "reason": reason,
-            "message": "上一个掌机已释放控制权，可以接管",
         })
 
     async def _send_busy_error(self, ws, session: str, owner_session: str) -> None:
@@ -242,16 +239,15 @@ class ControlSessions:
         from_app = self._owner_view(session)
         from_key = str(from_app.get("appKeyId") or "")
         owner_key = str(owner_app.get("appKeyId") or "")
-        message = (
-            "上一次连接尚未释放，请稍后重试"
+        reason = (
+            "CONTROL_BUSY_SAME_APP"
             if from_key and from_key == owner_key
-            else "该机器人正在被其他终端控制，请先在该终端结束控制并断开连接。"
+            else "CONTROL_BUSY_BY_OTHER"
         )
         await ws.send_json({
             "type": "error",
             "code": "CONTROL_BUSY",
-            "reason": "CONTROL_BUSY_BY_OTHER",
-            "message": message,
+            "reason": reason,
             "owner": owner_app,
         })
 
@@ -262,9 +258,6 @@ class ControlSessions:
             "type": "error",
             "code": "CONTROL_BUSY",
             "reason": "CONTROL_BUSY_BY_OTHER",
-            "message": (
-                "上一个掌机正在操控，已向其发送接管确认请求；请先在上一个掌机上"
-                "释放控制权，或等待上一台确认释放控制权后再连接"),
             "owner": owner,
             "takeover": {
                 "request_id": req["requestId"],
@@ -279,8 +272,7 @@ class ControlSessions:
             # Expired between acquire and inspection; caller can retry.
             await ws.send_json({
                 "type": "error", "code": "CONTROL_BUSY",
-                "reason": "CONTROL_BUSY_BY_OTHER",
-                "message": "控制权正在交接，请重试连接",
+                "reason": "CONTROL_BUSY_HANDOFF",
             })
             return
         await self._expire_takeover()
@@ -293,13 +285,13 @@ class ControlSessions:
                 "type": "takeover_result",
                 "request_id": existing["requestId"],
                 "status": "superseded",
-                "message": "控制端已变化，请重试连接",
+                "reason": "owner_changed",
             })
             await self._send(existing["toSession"], {
                 "type": "takeover_result",
                 "request_id": existing["requestId"],
                 "status": "cancelled",
-                "message": "接管请求已失效",
+                "reason": "owner_changed",
             })
             existing = None
         if existing is not None and existing["toSession"] == owner_session:
@@ -315,13 +307,13 @@ class ControlSessions:
                 "type": "takeover_result",
                 "request_id": existing["requestId"],
                 "status": "superseded",
-                "message": "已有新的设备发起接管请求，请稍后重试",
+                "reason": "new_request",
             })
             await self._send(existing["toSession"], {
                 "type": "takeover_result",
                 "request_id": existing["requestId"],
                 "status": "cancelled",
-                "message": "接管请求已被新的设备取代",
+                "reason": "superseded",
             })
         if not owner_app:
             # Owner is not a WS session we can ask (e.g. local service token).
@@ -329,9 +321,6 @@ class ControlSessions:
                 "type": "error",
                 "code": "CONTROL_BUSY",
                 "reason": "CONTROL_BUSY_BY_OTHER",
-                "message": (
-                    "上一个控制端正在操控，请先在上一个掌机上释放控制权后"
-                    "再连接"),
                 "owner": {},
                 "takeover": None,
             })
@@ -351,9 +340,6 @@ class ControlSessions:
                 "type": "error",
                 "code": "CONTROL_BUSY",
                 "reason": "CONTROL_BUSY_BY_OTHER",
-                "message": (
-                    "上一个控制端正在操控，请先在上一个掌机上释放控制权后"
-                    "再连接"),
                 "owner": owner_app,
                 "takeover": None,
             })
@@ -518,6 +504,12 @@ class ControlSessions:
             return self._spawn_envelopes(
                 session, body,
                 lambda: self._mode_service.handle(session, token, env))
+        if body == "fault_sync":
+            self._access.verify(token, "read")
+            if self._faults is None:
+                return []
+            return [self._faults.sync_envelope(
+                env.fault_sync.since_seq, env.fault_sync.limit or 100)]
         scope = "read" if body == "query" else "admin" if body == "reset" else "control"
         self._access.verify(token, scope)
         if body == "query":
@@ -599,7 +591,7 @@ class ControlSessions:
                 raise
             self._holders.add(session)
             await self._cancel_takeover_from(session, "cancelled",
-                                             "请求方已获得控制权")
+                                             "requester_gained_control")
             await ws.send_json(result)
         elif kind == "lease.release":
             self._access.verify(token, "control")
@@ -614,7 +606,7 @@ class ControlSessions:
             else:
                 await ws.send_json(result)
             await self._cancel_takeover_from(session, "cancelled",
-                                             "接管请求已取消")
+                                             "requester_released")
         else:
             return False
         return True
@@ -644,14 +636,12 @@ class ControlSessions:
             await ws.send_json({
                 "type": "error", "code": "TAKEOVER_REQUEST_INVALID",
                 "request_id": request_id,
-                "message": "takeover request is missing, expired or already handled",
             })
             return True
         if self._lease.owner != session or req["toSession"] != session:
             await ws.send_json({
                 "type": "error", "code": "TAKEOVER_NOT_ALLOWED",
                 "request_id": request_id,
-                "message": "only the current control owner may answer a takeover request",
             })
             return True
         self._takeover = None
@@ -666,13 +656,11 @@ class ControlSessions:
             await self._send(session, lease_msg)
             await self._send(session, {
                 "type": "takeover_result", "request_id": request_id,
-                "status": "accepted",
-                "message": "已确认让出控制权，下一个掌机可以接管",
+                "status": "accepted", "role": "owner",
             })
             await self._send(req["fromSession"], {
                 "type": "takeover_result", "request_id": request_id,
-                "status": "accepted",
-                "message": "上一个掌机已确认释放控制权，现在可以接管",
+                "status": "accepted", "role": "requester",
             })
             logger.info("control takeover accepted: from=%s to=%s",
                         req["fromSession"][:8], session[:8],
@@ -680,13 +668,11 @@ class ControlSessions:
         else:
             await self._send(session, {
                 "type": "takeover_result", "request_id": request_id,
-                "status": "rejected",
-                "message": "已拒绝接管请求，你仍持有控制权",
+                "status": "rejected", "role": "owner",
             })
             await self._send(req["fromSession"], {
                 "type": "takeover_result", "request_id": request_id,
-                "status": "rejected",
-                "message": "上一个掌机拒绝了接管请求，你未获得控制权；请先在上一个掌机上释放控制权后再试",
+                "status": "rejected", "role": "requester",
             })
             logger.info("control takeover rejected: from=%s by=%s",
                         req["fromSession"][:8], session[:8],
@@ -783,7 +769,7 @@ class ControlSessions:
         await self._lease.release(session, "disconnect")
         self._holders.discard(session)
         await self._cancel_takeover_from(session, "cancelled",
-                                         "接管请求方已断开")
+                                         "requester_disconnected")
         if was_owner:
             await self._owner_released(session, "disconnect")
         self._connections.pop(session, None)

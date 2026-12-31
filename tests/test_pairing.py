@@ -826,7 +826,8 @@ def test_first_connected_device_gets_ban_warning_once_across_restart(
         assert rejected.status_code == 429
         assert rejected.json()["error"]["code"] == "PAIR_BLOCKED"
 
-    # Restart rp_server before anyone connects: the pending warning persists.
+    # Restart rp_server before anyone connects: the warning is in the
+    # fault history (SQLite) and survives the restart; no old Notice replay.
     clock[0] += 50
     restarted = make_app(tmp_path, monkeypatch, clock=clock, ttl=120)
     with TestClient(restarted) as client:
@@ -835,22 +836,27 @@ def test_first_connected_device_gets_ban_warning_once_across_restart(
             _ws_authenticate(ws, private, key_id)
             assert _ws_recv_body(ws, "conn").conn.protocol_version == 2
             _ws_recv_body(ws, "status")
-            notice = _ws_recv_body(ws, "notice").notice
-            assert notice.code == "PAIRING_BLOCK_WARNING"
-            assert notice.replayed is False
-            fields = {field.key: field.value for field in notice.fields}
+            _ws_recv_body(ws, "fault_state")
+            req = Envelope()
+            req.fault_sync.since_seq = 0
+            req.fault_sync.limit = 100
+            ws.send_bytes(req.SerializeToString())
+            resp = _ws_recv_body(ws, "fault_sync_response").fault_sync_response
+            record = next(r for r in resp.records if r.code == "SRV_PAIRING_BLOCK_WARNING")
+            assert record.severity == 2
+            fields = {field.key: field.value for field in record.fields}
             assert fields["appKeyId"] == banned_key_id
             assert fields["failureCount"] == "6"
-            assert banned_public not in notice.text
             assert banned_public not in str(fields)
-            assert code not in notice.text and wrong not in notice.text
+            assert code not in str(fields) and wrong not in str(fields)
 
-        # The next connection must not receive the one-shot warning again.
+        # A second connection sees the same history record, no fresh notice.
         with client.websocket_connect(
                 "/ws", subprotocols=["roboparty.v2.proto"]) as ws:
             _ws_authenticate(ws, private, key_id)
             _ws_recv_body(ws, "conn")
             _ws_recv_body(ws, "status")
+            _ws_recv_body(ws, "fault_state")
             ws.send_json({"type": "lease.acquire"})
             seen_notice = False
             lease = None
@@ -869,7 +875,7 @@ def test_first_connected_device_gets_ban_warning_once_across_restart(
             assert lease is not None and lease["status"] == "acquired"
             assert seen_notice is False
 
-    # Consumed warning stays consumed across another restart.
+    # History stays across another restart (now from SQLite).
     restarted_again = make_app(tmp_path, monkeypatch, clock=clock, ttl=120)
     with TestClient(restarted_again) as client:
         with client.websocket_connect(
@@ -877,20 +883,13 @@ def test_first_connected_device_gets_ban_warning_once_across_restart(
             _ws_authenticate(ws, private, key_id)
             _ws_recv_body(ws, "conn")
             _ws_recv_body(ws, "status")
-            ws.send_json({"type": "lease.acquire"})
-            seen_notice = False
-            for _ in range(100):
-                message = ws.receive()
-                if message.get("text"):
-                    payload = json.loads(message["text"])
-                    if payload.get("type") == "lease":
-                        break
-                elif message.get("bytes"):
-                    env = Envelope()
-                    env.ParseFromString(message["bytes"])
-                    if env.WhichOneof("body") == "notice":
-                        seen_notice = True
-            assert seen_notice is False
+            _ws_recv_body(ws, "fault_state")
+            req = Envelope()
+            req.fault_sync.since_seq = 0
+            req.fault_sync.limit = 100
+            ws.send_bytes(req.SerializeToString())
+            resp = _ws_recv_body(ws, "fault_sync_response").fault_sync_response
+            assert any(r.code == "SRV_PAIRING_BLOCK_WARNING" for r in resp.records)
 
 
 class _LocalClientApp:

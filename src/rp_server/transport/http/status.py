@@ -23,7 +23,7 @@ from ...protocol import INFERENCE_POLICY
 
 def register(app, *, hardware_status, required_hardware, hardware_ready,
              miio, mock, developer_mode, policy, joy, telemetry, motor_errors,
-             notices=None, status=None, lease=None, default_policy=""):
+             notices=None, status=None, lease=None, default_policy="", faults=None):
     @app.get("/health")
     async def health():
         ready = hardware_ready()
@@ -51,6 +51,39 @@ def register(app, *, hardware_status, required_hardware, hardware_ready,
             "load": load,
         }
 
+    @app.post("/debug/fault")
+    async def debug_fault(request: Request):
+        """Inject a fault condition/history event for field testing.
+
+        Body: ``{"code": "SRV_...", "active": true|false, "detail_key": "",
+        "text": "...", "fields": {...}}`` sets/clears a realtime condition
+        (history is written on the absent -> present edge). ``{"code": "...",
+        "event": true}`` records a history-only event. Gated by RP_DEBUG_API=1
+        and the normal admin bearer check.
+        """
+        if os.environ.get("RP_DEBUG_API") != "1" or faults is None:
+            return JSONResponse({"error": "debug api disabled"}, status_code=404)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        code = str(body.get("code", "") or "").strip()
+        if not code:
+            return JSONResponse({"error": "code required"}, status_code=400)
+        text = str(body.get("text", "") or "")
+        fields = body.get("fields") or {}
+        if body.get("event"):
+            record = await faults.record_event(code, text=text, fields=fields)
+            return {"ok": True, "event_code": code, "seq": record["seq"] if record else None}
+        active = bool(body.get("active", True))
+        detail_key = str(body.get("detail_key", "") or "")
+        await faults.set_condition(code, detail_key, active=active,
+                                   text=text, fields=fields)
+        items = [item.code for item in faults.snapshot().items]
+        return {"ok": True, "active_codes": items}
+
     @app.post("/debug/notice")
     async def debug_notice(request: Request):
         """Emit one notice into the live broadcast; field debugging only.
@@ -64,7 +97,6 @@ def register(app, *, hardware_status, required_hardware, hardware_ready,
         env = await notices.emit(
             str(body.get("code", "DEBUG")),
             severity=str(body.get("severity", "info")),
-            text=str(body.get("text", "")),
             fields=body.get("fields") or {},
             sticky=bool(body.get("sticky", False)),
         )

@@ -83,7 +83,7 @@ class NoticeLog:
             out.append(env)
         return out
 
-    async def emit(self, code: str, *, severity: str = "info", text: str = "",
+    async def emit(self, code: str, *, severity: str = "info",
                    fields: Optional[dict] = None, sticky: bool = False,
                    once: bool = False) -> Envelope:
         async with self._lock:
@@ -92,7 +92,6 @@ class NoticeLog:
                 seq=self._seq,
                 code=code,
                 severity=SEVERITY.get(severity, status_pb2.NOTICE_SEVERITY_INFO),
-                text=text,
                 at_ms=int(time.time() * 1000),
                 sticky=sticky,
             )
@@ -109,7 +108,7 @@ class NoticeLog:
             self._save()
             env = Envelope()
             env.notice.CopyFrom(notice)
-        logger.info("notice %s seq=%d %s", code, notice.seq, text,
+        logger.info("notice %s seq=%d fields=%s", code, notice.seq, dict(fields or {}),
                     extra={"event_type": "notice", "code": code})
         # One-shot notices are held for the next authenticated connection.
         if not once and self._broadcast is not None:
@@ -195,7 +194,6 @@ class NoticeLog:
                     seq=int(item["seq"]),
                     code=str(item["code"]),
                     severity=int(item.get("severity", 1)),
-                    text=str(item.get("text", "")),
                     at_ms=int(item.get("at_ms", 0)),
                     sticky=bool(item.get("sticky", False)),
                 )
@@ -223,7 +221,7 @@ class NoticeLog:
         payload = {
             "items": [
                 {"seq": n.seq, "code": n.code, "severity": int(n.severity),
-                 "text": n.text, "at_ms": n.at_ms, "sticky": n.sticky,
+                 "at_ms": n.at_ms, "sticky": n.sticky,
                  "once": n.seq in self._once,
                  "fields": [{"key": f.key, "value": f.value} for f in n.fields]}
                 for n in self._items

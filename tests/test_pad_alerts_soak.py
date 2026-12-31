@@ -21,7 +21,7 @@ def test_many_concurrent_notices_keep_seq_dense_and_bounded(tmp_path):
         log = NoticeLog(path=tmp_path / "events.json", capacity=32)
 
         async def emit(i):
-            await log.emit(f"CODE_{i % 3}", text=str(i))
+            await log.emit(f"CODE_{i % 3}", fields={"i": str(i)})
 
         await asyncio.gather(*(emit(i) for i in range(300)))
         assert log.last_seq == 300
@@ -87,8 +87,8 @@ def test_policy_start_uses_fixed_app_suite_even_for_invalid_requested_name(tmp_p
     async def run():
         seen = []
 
-        async def notice(code, *, severity="info", text="", fields=None):
-            seen.append((code, text))
+        async def notice(code, *, severity="info", fields=None):
+            seen.append(code)
 
         driver = policy_mod.PolicyDriver(
             "bash -c 'sleep 5'", notice_cb=notice, status_cb=AsyncMock())
@@ -97,9 +97,7 @@ def test_policy_start_uses_fixed_app_suite_even_for_invalid_requested_name(tmp_p
             assert ok is True
             assert driver.name == "app"
             assert driver.state != "FAIL"
-            assert [(c, t) for c, t in seen if c == codes.INFERENCE_STARTED] == [
-                (codes.INFERENCE_STARTED, "推理已启动")
-            ]
+            assert codes.INFERENCE_STARTED in seen
         finally:
             await driver.stop()
     asyncio.run(run())

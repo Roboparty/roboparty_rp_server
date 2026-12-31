@@ -97,19 +97,6 @@ Secrets belong in `/etc/rp-server/rp-server.env` (0600), not in the template.
   hard-codes the default `StateDirectory` path — a custom `RP_LOG_DIR` needs
   that rule updated too.
 
-### RDK X5 (D-Robotics) Deployment
-
-X5 uses the ROS 2 colcon workspace under `~/atom01_deploy`. Point
-`RP_ROBOT_CONFIG` at the workspace config, then install the deb package.
-
-- Symlink pybind modules into `dist-packages`.
-- X5 has no BMS — set `hardware.required: ["motors", "imu"]`.
-- Install `python3-evdev` from the official deb; do NOT pip install.
-- `rp_server` and `start_robot.sh` compete for the CAN bus — run only one at a time.
-- `rp-server` runs as `robo` and needs `CAP_NET_RAW` for CAN read probing plus
-  `LimitRTPRIO` / `LimitMEMLOCK` for CAN threads; `/etc/rp-server/auth` must be
-  owned by `robo` (`debian/postinst` fixes it on install/upgrade).
-
 ### Self-Check
 
 - [ ] `systemctl is-active rp-server` → `active`

@@ -92,19 +92,6 @@ systemctl restart rp-server rp-priv
   `policy.log` 由 `/etc/logrotate.d/roboparty-rp-server` 轮转，该规则写死了默认
   `StateDirectory` 路径，自定义 `RP_LOG_DIR` 时需要同步改规则。
 
-### RDK X5（D-Robotics）部署
-
-X5 使用 `~/atom01_deploy` 下的 ROS 2 colcon 工作区。把 `RP_ROBOT_CONFIG` 指向
-工作区配置后再安装 deb 包。
-
-- 把 pybind 模块软链进 `dist-packages`。
-- X5 没有 BMS —— 设置 `hardware.required: ["motors", "imu"]`。
-- `python3-evdev` 用官方 deb 安装，不要 pip install。
-- `rp_server` 与 `start_robot.sh` 竞争 CAN 总线，同一时间只能跑一个。
-- `rp-server` 以 `robo` 运行，CAN 读探测需要 `CAP_NET_RAW`，CAN 线程需要
-  `LimitRTPRIO` / `LimitMEMLOCK`；`/etc/rp-server/auth` 必须归 `robo` 所有
-  （`debian/postinst` 在安装/升级时修正）。
-
 ### 自检
 
 - [ ] `systemctl is-active rp-server` → `active`

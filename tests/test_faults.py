@@ -128,7 +128,7 @@ def test_service_battery_thresholds_and_hysteresis(tmp_path):
         store = FaultStore(tmp_path / "state.sqlite3")
         service = FaultService(store)
         await service.on_battery(50.0)
-        assert service.snapshot().items == []
+        assert len(service.snapshot().items) == 0
         assert store.count() == 0
 
         await service.on_battery(20.0)
@@ -149,7 +149,7 @@ def test_service_battery_thresholds_and_hysteresis(tmp_path):
         assert service.snapshot().items
         await service.on_battery(22.0)
         assert store.count() == 2
-        assert service.snapshot().items == []
+        assert len(service.snapshot().items) == 0
         service.close()
 
     run(scenario())
@@ -167,7 +167,7 @@ def test_service_protect_robot_events_and_stop_failed(tmp_path):
         assert state_codes == {"SRV_JOINT_LIMIT", "SRV_ROBOT_FALL"}
 
         await service.on_protect_state("disabled")
-        assert service.snapshot().items == []
+        assert len(service.snapshot().items) == 0
         # cleared condition recurring writes a new history row
         await service.on_robot_event({"code": 12, "outcome": "failed", "state": "protecting"})
         assert sum(1 for r in store.list_recent() if r["code"] == "SRV_JOINT_LIMIT") == 2
@@ -194,11 +194,11 @@ def test_service_policy_lifecycle_rules(tmp_path):
         await service.on_policy_notice("INFERENCE_EXITED", text="exited", fields={"exit_code": 1})
         assert [i.code for i in service.snapshot().items] == ["SRV_INFERENCE_EXITED"]
         await service.on_policy_notice("INFERENCE_STARTED", text="ok")
-        assert service.snapshot().items == []
+        assert len(service.snapshot().items) == 0
         await service.on_policy_notice("INFERENCE_START_FAILED", text="fail")
         assert [i.code for i in service.snapshot().items] == ["SRV_INFERENCE_START_FAILED"]
         await service.on_policy_notice("INFERENCE_STOPPED", text="stopped")
-        assert service.snapshot().items == []
+        assert len(service.snapshot().items) == 0
         record_codes = [r["code"] for r in store.list_recent()]
         assert record_codes.count("SRV_INFERENCE_LOST") == 1
         service.close()
@@ -244,7 +244,7 @@ def test_retry_pending_writes_failed_conditions_without_duplicates(tmp_path):
         store.append = flaky_append  # type: ignore[method-assign]
         await service.set_condition("SRV_INFERENCE_LOST", active=True, text="lost")
         assert store.count() == 0
-        assert service.snapshot().items == []
+        assert len(service.snapshot().items) == 0
         assert all(e.WhichOneof("body") != "fault_record" for e in broadcasts)
 
         written = await service.retry_pending()
@@ -310,7 +310,7 @@ def test_inference_stopped_does_not_clear_unexpected_exit(tmp_path):
         await service.on_policy_notice("INFERENCE_STOPPED", text="stopped")
         assert [i.code for i in service.snapshot().items] == ["SRV_INFERENCE_EXITED"]
         await service.on_policy_notice("INFERENCE_STARTED", text="started")
-        assert service.snapshot().items == []
+        assert len(service.snapshot().items) == 0
         service.close()
 
     run(scenario())

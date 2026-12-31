@@ -1,3 +1,11 @@
+roboparty-rp-server (1.7.7-1) unstable; urgency=medium
+
+  * Preserve the shared control lock as root:robo 0660 on install, upgrade
+    and boot. This lets TUI open it with O_CREAT under fs.protected_regular
+    while RPServer retains group access and existing locks stay in effect.
+
+ -- RoboParty <2321901849@qq.com>  Thu, 31 Dec 2026 16:02:00 +0800
+
 roboparty-rp-server (1.7.6-1) unstable; urgency=medium
 
   * Joy: publish one control frame as one UDP datagram. Clients resend every

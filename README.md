@@ -419,6 +419,19 @@ dpkg-buildpackage -us -uc -b
 sudo dpkg -i ../roboparty-rp-server_*.deb
 ```
 
+### Shared control lock
+
+RPServer (user `robo`) and TUI maintenance tasks (root) use the same
+`/dev/shm/roboparty-control.lock` for exclusive access. The package applies
+`/usr/lib/tmpfiles.d/roboparty-control.conf` on install and upgrade. Systemd
+applies it again on boot because `/dev/shm` is temporary. The expected owner
+and mode are `root:robo 0660`. Root ownership permits TUI's `O_CREAT` in the
+sticky directory with `fs.protected_regular` enabled.
+
+Check the file with `stat -c '%U:%G %a %i' /dev/shm/roboparty-control.lock`.
+Use `lslocks` to check for a holder. Deleting or replacing the file can split
+the lock across two inodes and allow concurrent control and maintenance.
+
 ### Python dependencies
 
 The Debian package declares its Python dependencies in `debian/control`

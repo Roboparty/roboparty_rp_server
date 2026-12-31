@@ -231,6 +231,30 @@ class ControlSessions:
             "message": "上一个掌机已释放控制权，可以接管",
         })
 
+    async def _send_busy_error(self, ws, session: str, owner_session: str) -> None:
+        """Reject a normal lease acquire without creating a takeover request.
+
+        Takeover confirmation is reserved capability and only starts on an
+        explicit takeover.request message; a normal handheld connect must not
+        notify the current owner.
+        """
+        owner_app = self._owner_view(owner_session)
+        from_app = self._owner_view(session)
+        from_key = str(from_app.get("appKeyId") or "")
+        owner_key = str(owner_app.get("appKeyId") or "")
+        message = (
+            "上一次连接尚未释放，请稍后重试"
+            if from_key and from_key == owner_key
+            else "该机器人正在被其他终端控制，请先在该终端结束控制并断开连接。"
+        )
+        await ws.send_json({
+            "type": "error",
+            "code": "CONTROL_BUSY",
+            "reason": "CONTROL_BUSY_BY_OTHER",
+            "message": message,
+            "owner": owner_app,
+        })
+
     async def _notify_busy_owner(self, ws, session, owner_session: str,
                                  owner_app: dict, req: dict) -> None:
         owner = self._owner_view(owner_session)
@@ -570,7 +594,7 @@ class ControlSessions:
                     session, lambda: self._access.verify(token, "control"))
             except ControlError as exc:
                 if exc.code == "CONTROL_BUSY" and self._lease.owner not in (None, session):
-                    await self._handle_busy_acquire(ws, session)
+                    await self._send_busy_error(ws, session, self._lease.owner)
                     return True
                 raise
             self._holders.add(session)
@@ -596,7 +620,15 @@ class ControlSessions:
         return True
 
     async def takeover_message(self, ws, session, token, msg):
-        """JSON takeover_response from the current control owner; False if not one."""
+        """Reserved takeover protocol (takeover.request / takeover_response).
+
+        Not triggered by a normal busy lease.acquire; clients in the current
+        phase do not send it. Kept for future upper-computer/pairing stages.
+        """
+        if msg.get("type") == "takeover.request":
+            self._access.verify(token, "control")
+            await self._handle_busy_acquire(ws, session)
+            return True
         if msg.get("type") != "takeover_response":
             return False
         self._access.verify(token, "control")

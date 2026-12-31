@@ -36,7 +36,7 @@ class BoardAbout:
         self._package_timeout_s = package_timeout_s
         self._package_runner = package_runner or subprocess.run
         self._clock = clock
-        self._packages_cache = {"at": 0.0, "packages": [], "status": "unavailable"}
+        self._packages_cache = {"at": None, "packages": [], "status": "unavailable"}
 
     def software_sn(self) -> str:
         try:
@@ -63,7 +63,8 @@ class BoardAbout:
 
     def deb_packages(self) -> tuple[list[dict[str, str]], str]:
         now = self._clock()
-        if now - self._packages_cache["at"] < self._package_cache_s:
+        cached_at = self._packages_cache["at"]
+        if cached_at is not None and now - cached_at < self._package_cache_s:
             return ([dict(item) for item in self._packages_cache["packages"]],
                     self._packages_cache["status"])
         packages, status = self._query_packages()

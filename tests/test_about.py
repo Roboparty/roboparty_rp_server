@@ -37,7 +37,7 @@ class FakeProc:
 
 @dataclass
 class FakeClock:
-    now: float = 100.0
+    now: float = 0.0
 
     def __call__(self):
         return self.now

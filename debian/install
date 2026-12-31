@@ -1,3 +1,4 @@
+config/roboparty-control.conf usr/lib/tmpfiles.d/
 etc/default/rp-server etc/default/
 etc/logrotate.d/roboparty-rp-server etc/logrotate.d/
 etc/systemd/system/rp-server.service etc/systemd/system/

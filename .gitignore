@@ -32,3 +32,6 @@ logs/
 
 # proto wheel
 dist/
+
+# Local control lock package test
+/tests/test_control_lock_package.py
